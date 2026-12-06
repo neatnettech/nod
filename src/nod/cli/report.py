@@ -1,13 +1,16 @@
-"""Self contained, printable HTML sprint report for one cycle: summary, breakdown, cuttable task cards."""
-from datetime import timezone
+"""Self contained, printable HTML sprint report for one cycle: its figures, then cuttable task cards."""
+from datetime import date, timezone
 from html import escape
 from urllib.parse import quote
 
 from nod.application.services import is_overdue, stage_seconds, today
-from nod.domain.enums import CycleStatus, Priority, WorkItemStatus
+from nod.cli.live_ui import LIVE_SCRIPT, agent_panel, cycle_form, item_bar, nav_bar, tabs
+from nod.domain.enums import INITIAL_STATUSES, Priority, WorkItemStatus
 
 PRIORITY_ORDER = list(Priority)
 STATUS_ORDER = list(WorkItemStatus)
+# the stages a chart shows, in the order work finishes, so a bar fills from the left like progress
+STAGES = (WorkItemStatus.DONE, WorkItemStatus.IN_PROGRESS, WorkItemStatus.HOLD, WorkItemStatus.TODO, WorkItemStatus.BACKLOG)
 # sticky note pastels, one per module
 NOTE_COLOURS = ("#fbe38a", "#f9c5c0", "#bfe0f2", "#cbe8b5", "#fcd1a4", "#ddd0f0")
 
@@ -24,20 +27,40 @@ h1 { font-size: 28px; margin: 0; text-transform: uppercase; letter-spacing: .02e
 h2 { display: inline-flex; gap: 12px; align-items: center; font-size: 18px; text-transform: uppercase;
   margin: 40px 0 20px; padding-bottom: 6px; border-bottom: 2.5px solid var(--ink); }
 h2 .chip { font-size: 12px; }
-.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
 .panel { border: 1.5px solid var(--ink); background: #fff; }
 .panel > .head { border-bottom: 1.5px solid var(--ink); padding: 6px 12px; font-weight: 700; text-transform: uppercase; }
 .panel > .head small { font-weight: 400; color: var(--muted); text-transform: none; margin-left: 6px; }
 .panel > .body { padding: 14px 12px; }
-.big { font-size: 30px; font-weight: 700; }
-.big.hl { background: var(--accent); padding: 0 8px; }
-.meters { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-.meter { display: grid; grid-template-columns: 130px 1fr 110px; gap: 14px; align-items: center; margin: 10px 0; }
-.label { border: 1.5px solid var(--ink); padding: 6px 4px; text-align: center; font-weight: 700; text-transform: uppercase; font-size: 11px; }
-.label.on { background: var(--accent); }
 .track { height: 18px; border: 1px solid var(--muted); background: #fff; }
 .fill { height: 100%; background: var(--muted); }
 .fill.on { background: var(--ink); }
+/* a cycle in figures. Every bar uses one colour per stage: done is ink, the work in hand the accent,
+   hold the accent struck through, what waits grey */
+.summary { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 16px; }
+h1 + .summary { margin-top: 24px; }
+.hero { display: flex; align-items: baseline; gap: 10px; font-weight: 700; text-transform: uppercase; }
+.hero b { font-size: 48px; line-height: 1; }
+.figures { color: var(--muted); margin: 8px 0 26px; }
+.lane { position: relative; }
+.split { display: flex; gap: 2px; height: 28px; }
+.split > i, .key i { background: var(--c); }
+.st-done { --c: var(--ink); }
+.st-in_progress { --c: var(--accent); }
+.st-hold { --c: repeating-linear-gradient(135deg, var(--ink) 0 1.5px, var(--accent) 1.5px 6px); }
+.st-todo { --c: var(--muted); }
+.st-backlog { --c: #d3d2cb; }
+.key { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 12px; font-size: 11px; text-transform: uppercase; }
+.key span { display: inline-flex; align-items: center; gap: 6px; }
+.key i { width: 12px; height: 12px; }
+/* today in the cycle's dates: done reaching past the line is ahead of the calendar */
+.today { position: absolute; top: -18px; bottom: -4px; width: 2px; margin-left: -1px; background: var(--ink); box-shadow: 0 0 0 1.5px #fff; }
+.today::after { content: "today"; position: absolute; top: -3px; left: 6px; font-size: 10px; font-weight: 700; text-transform: uppercase; }
+.today.late::after { left: auto; right: 6px; }
+.mod { display: grid; grid-template-columns: 130px minmax(0, 1fr) auto; gap: 14px; align-items: center; margin: 10px 0; }
+.mod .split { height: 16px; }
+.mod .fig { min-width: 72px; text-align: right; }
+.label { border: 1.5px solid var(--ink); padding: 6px 4px; text-align: center; font-weight: 700; text-transform: uppercase; font-size: 11px;
+  overflow-wrap: anywhere; }
 .legend { margin: -6px 0 16px; font-size: 11px; text-transform: uppercase; }
 .legend span { display: inline-block; width: 12px; height: 12px; border: 1.5px solid var(--ink); vertical-align: -2px; margin: 0 6px 0 14px; }
 .legend span:first-child { margin-left: 0; }
@@ -78,8 +101,16 @@ a { color: inherit; }
   padding: 8px 12px; border: 1.5px solid var(--ink); margin-top: -1.5px; }
 .cycle.on { background: var(--accent-soft); }
 .cycle .name { font-weight: 700; text-transform: uppercase; overflow-wrap: anywhere; }
-.cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 16px; align-items: start; }
+.cols { display: grid; gap: 12px; align-items: start; }
 .head.on { background: var(--accent); }
+/* kanban: one fixed column per status, so a card always has somewhere to move to */
+.page:has(.kanban) { max-width: 1500px; }
+.kanban { display: grid; gap: 12px; align-items: stretch; }
+.col { display: flex; flex-direction: column; }
+.col > .body { display: flex; flex-direction: column; gap: 8px; padding: 8px; min-height: 96px; background: #f6f5f0; flex: 1; }
+.kanban .note { min-height: 0; padding: 9px 10px 8px; gap: 6px; }
+.kanban .note .t { font-size: 13px; line-height: 1.35; }
+.kanban .note .id .badge { display: none; }  /* the column already says it */
 .line { padding: 5px 0; border-top: 1px solid #ddd; overflow-wrap: anywhere; }
 .line:first-child { border-top: none; padding-top: 0; }
 .line .badge, .line .pill { display: inline-block; vertical-align: middle; margin-left: 4px; }
@@ -95,11 +126,9 @@ footer { margin-top: 40px; color: var(--muted); font-size: 11px; text-transform:
   padding: 2px 9px; font-weight: 700; font-size: 11px; text-transform: uppercase; }
 #live.off { background: var(--ink); color: #fff; }
 #live.off i { background: #fff; animation: none; }
-#feed { position: fixed; bottom: 12px; right: 16px; z-index: 2; width: 330px; font-size: 11px; }
-#feed a { display: block; border: 1.5px solid var(--ink); background: #fff; padding: 4px 9px; margin-top: -1.5px;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-decoration: none; }
-#feed a:first-child { background: var(--accent-soft); font-weight: 700; }
-#feed a:hover { background: var(--accent); }
+#feed a { display: block; padding: 5px 0; border-top: 1px solid #ddd; text-decoration: none; overflow-wrap: anywhere; }
+#feed a:first-child { border-top: none; padding-top: 0; font-weight: 700; }
+#feed a:hover { background: var(--accent-soft); }
 @media (prefers-reduced-motion: reduce) {
   *, ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
 }
@@ -107,7 +136,7 @@ footer { margin-top: 40px; color: var(--muted); font-size: 11px; text-transform:
 @media print {
   * { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
   .page { margin: 0; border: none; padding: 0; max-width: none; }
-  #live, #feed { display: none; }
+  #live { display: none; }
 }
 """
 
@@ -116,46 +145,96 @@ def _hours(value: float) -> str:
     return f"{round(value, 1):g}h"
 
 
-def _meters(rows: list[tuple[str, int, float]], highlight: str | None) -> str:
-    """rows: (label, count, hours). Bar length is the share of items."""
-    total = sum(count for _, count, _ in rows) or 1
-    out = []
-    for label, count, hours in rows:
-        on = " on" if label == highlight else ""
-        out.append(
-            f'<div class="meter"><div class="label{on}">{escape(label)}</div>'
-            f'<div class="track"><div class="fill{on}" style="width:{count / total * 100:.1f}%"></div></div>'
-            f"<div>{count} · {_hours(hours)}</div></div>"
+def _stage_text(status, part) -> str:
+    """One stage of a group in words: its name, how many items, their estimate."""
+    hours = sum(x.estimate or 0 for x in part)
+    return f"{status.value.replace('_', ' ')} {len(part)}{f' · {_hours(hours)}' if hours else ''}"
+
+
+def _split(group, measure, length: float = 100, vt: str = "") -> str:
+    """A stacked bar of a group of items, one block per stage, as long as its share by measure. length is
+    the bar's share of its lane, so the bars of several groups compare; vt names the blocks on the live
+    page, so they slide when an item moves."""
+    blocks, said = [], []
+    for status in STAGES:
+        part = [x for x in group if x.status == status]
+        if not part:
+            continue
+        text = _stage_text(status, part)
+        said.append(text)
+        if amount := sum(measure(x) for x in part):
+            name = f";view-transition-name:{vt}{status.value}" if vt else ""
+            blocks.append(f'<i class="st-{status.value}" style="flex:{amount:g}{name}" title="{text}"></i>')
+    return f'<div class="split" role="img" aria-label="{", ".join(said)}" style="width:{length:.1f}%">{"".join(blocks)}</div>'
+
+
+def _calendar(cycle) -> tuple[str, float | None]:
+    """Where today falls in a cycle's dates, in words, and while the cycle runs the share of it gone by at
+    the end of today. Nothing for a cycle without both dates."""
+    try:
+        start, end = date.fromisoformat(cycle.start_date or ""), date.fromisoformat(cycle.end_date or "")
+    except ValueError:
+        return "", None
+    days, day = (end - start).days + 1, (date.fromisoformat(today()) - start).days + 1
+    if day < 1:
+        return f"starts in {1 - day} day{'s' if day < 0 else ''}", None
+    if day > days:
+        return f"ended {day - days} day{'s' if day - days > 1 else ''} ago", None
+    return f"day {day} of {days}", 100 * day / days
+
+
+def _summary(cycle, items, module_name: dict, colour: dict, live: bool = False) -> str:
+    """The cycle in figures: the share done over a bar of every stage, with today's place in the cycle's
+    dates, then the same bar for each module, longest first on one scale. Measured by estimate when there
+    are estimates, else by item count, as _pct is. Empty when nothing but cancelled items."""
+    counted = [x for x in items if x.status != WorkItemStatus.CANCELLED]
+    if not counted:
+        return ""
+    total_h = sum(x.estimate or 0 for x in counted)
+
+    def measure(x):
+        return (x.estimate or 0) if total_h else 1
+
+    done = [x for x in counted if x.status == WorkItemStatus.DONE]
+    figures = [f"{len(done)} of {len(counted)} items done"]
+    if total_h:
+        figures.append(f"{_hours(sum(x.estimate or 0 for x in done))} of {_hours(total_h)}")
+    if cancelled := len(items) - len(counted):
+        figures.append(f"{cancelled} cancelled")
+    when, at = _calendar(cycle)
+    figures += [when] if when else []
+    marker = (
+        f'<span class="today{" late" if at > 50 else ""}" style="left:{at:.1f}%" title="Today, {when}"></span>'
+    ) if at is not None else ""
+    key = "".join(
+        f'<span><i class="st-{s.value}"></i>{_stage_text(s, part)}</span>'
+        for s in STAGES if (part := [x for x in counted if x.status == s])
+    )
+    progress = (
+        f'<div class="panel"><div class="head">Progress<small>{"by estimate" if total_h else "by item count"}</small></div>'
+        f'<div class="body"><div class="hero"><b>{_pct(items)}%</b>complete</div><div class="figures">{" · ".join(figures)}</div>'
+        f'<div class="lane">{_split(counted, measure, vt="g" if live else "")}{marker}</div><div class="key">{key}</div></div></div>'
+    )
+
+    groups = {}
+    for x in counted:
+        groups.setdefault(x.module_id, []).append(x)
+    size = {mid: sum(measure(x) for x in group) for mid, group in groups.items()}
+    longest = max(size.values()) or 1
+    rows = []
+    for mid, group in sorted(groups.items(), key=lambda kv: -size[kv[0]]):
+        hours = sum(x.estimate or 0 for x in group)
+        finished = sum(1 for x in group if x.status == WorkItemStatus.DONE)
+        rows.append(
+            f'<div class="mod"><span class="label" style="background:{colour[mid]}">{escape(module_name.get(mid, "no module"))}</span>'
+            f'<div class="lane">{_split(group, measure, 100 * size[mid] / longest, f"m{mid}".replace("-", "") if live else "")}</div>'
+            f'<span class="fig">{finished}/{len(group)}{f" · {_hours(hours)}" if hours else ""}</span></div>'
         )
-    return "".join(out)
-
-
-# ponytail: refetches the whole page every 1.5s and swaps it in when it changed; switch to SSE if this ever gets heavy.
-# Items carry a view-transition-name, so the browser animates each one from its old place to its new one.
-LIVE_SCRIPT = """<div id="live"><i></i><span>live</span></div>
-<script>
-const badge = document.getElementById("live");
-const states = () => new Map([...document.querySelectorAll("[data-id]")].map(e => [e.dataset.id, e.dataset.status]));
-const online = on => { badge.className = on ? "" : "off"; badge.lastChild.textContent = on ? "live" : "offline"; };
-let seen;
-setInterval(async () => {
-  try {
-    const response = await fetch(location.href, {cache: "no-store"});
-    if (!response.ok) throw new Error(response.status);
-    const text = await response.text();
-    online(true);
-    if (seen !== undefined && text !== seen) {
-      const next = new DOMParser().parseFromString(text, "text/html"), before = states();
-      const swap = () => { document.querySelector(".page").replaceWith(next.querySelector(".page")); document.title = next.title; };
-      if (document.startViewTransition) await document.startViewTransition(swap).updateCallbackDone; else swap();
-      for (const [id, status] of states())
-        if (before.get(id) !== status)
-          document.querySelectorAll(`[data-id="${CSS.escape(id)}"]`).forEach(e => e.classList.add("changed"));
-    }
-    seen = text;
-  } catch { online(false); }
-}, 1500);
-</script>"""
+    modules = (
+        '<div class="panel"><div class="head">Modules<small>done of items · estimate</small></div>'
+        f'<div class="body">{"".join(rows)}</div></div>'
+    )
+    return f'<div class="summary">{progress}{modules}</div>'
 
 
 def _pct(items) -> int:
@@ -184,7 +263,9 @@ def _cycle_time(items, worked=None) -> str:
     spans = [(x.completed_at - x.started_at).total_seconds() for x in done]
     text = f"avg {_span(sum(spans) / len(spans))} over {len(spans)}"
     active = [worked[x.identifier] for x in done if x.identifier in (worked or {})]
-    return text + (f", worked {_span(sum(active) / len(active))}" if active else "")
+    # under a minute says nothing, and is what a backdated item shows: its history was not rewritten
+    average = sum(active) / len(active) if active else 0
+    return text + (f", worked {_span(average)}" if average >= 60 else "")
 
 
 def _move_text(change) -> str:
@@ -197,8 +278,10 @@ def _when(moment) -> str:
     return utc.strftime("%H:%M UTC" if utc.date().isoformat() == today() else "%Y-%m-%d %H:%M UTC")
 
 
-def _note(x, colour: str, cycle_name: str | None = None, vt: str = "") -> str:
-    """vt: prefix for a view-transition-name, unique per place an item shows on one page; empty for print."""
+def _note(x, colour: str, cycle_name: str | None = None, vt: str = "", agent: bool = False, drag: bool = False,
+          module: str = "") -> str:
+    """vt: prefix for a view-transition-name, unique per place an item shows on one page; empty for print.
+    module: the module's name, for the board filter to match."""
     foot = [f'<span class="badge type">{x.type.value}</span>']
     if x.priority != Priority.NO_PRIORITY:
         foot.append(f'<span class="badge p-{x.priority.value}">{x.priority.value}</span>')
@@ -212,12 +295,16 @@ def _note(x, colour: str, cycle_name: str | None = None, vt: str = "") -> str:
     # a fixed start time, not a running clock: the page only changes when the work does
     if x.started_at and x.status == WorkItemStatus.IN_PROGRESS:
         foot.append(f'<span class="info">since {_when(x.started_at)}</span>')
+    if agent:
+        foot.append('<span class="badge s-in_progress">agent</span>')
     if x.plan_path:
         foot.append(f'<span class="badge" title="{escape(x.plan_path)}">plan</span>')
     if x.branch_name:
         foot.append(f'<span class="pill" title="{escape(x.branch_name)}">⎇ {escape(x.branch_name)}</span>')
+    attrs = f'data-module="{escape(module)}" ' if module else ""
     return (
-        f'<div class="note {x.status.value}" data-id="{escape(x.identifier)}" data-status="{x.status.value}" '
+        f'<div class="note {x.status.value}{" at-work" if agent else ""}" data-id="{escape(x.identifier)}" data-status="{x.status.value}" '
+        f'{"draggable=true " if drag else ""}{attrs}'
         f'style="background:{colour}{f";view-transition-name:{vt}{x.sequence_id}" if vt else ""}">'
         f'<div class="id"><span>{escape(x.identifier)}</span>'
         f'<span class="badge s-{x.status.value}">{x.status.value.replace("_", " ")}</span></div>'
@@ -227,11 +314,13 @@ def _note(x, colour: str, cycle_name: str | None = None, vt: str = "") -> str:
 
 
 def _link(x, label: str) -> str:
-    return f'<a class="item-link" href="/item/{quote(x.identifier, safe="")}">{label}</a>'
+    # not draggable itself, so a drag that starts on the link picks up the card under it
+    return f'<a class="item-link" draggable="false" href="/item/{quote(x.identifier, safe="")}">{label}</a>'
 
 
-def _line(x, vt: str = "", status: bool = False) -> str:
-    """One linked item on one line. status adds its badge, for lists that mix statuses."""
+def _line(x, vt: str = "", status: bool = False, working: bool = False) -> str:
+    """One linked item on one line. status adds its badge, for lists that mix statuses; working marks an
+    item an agent is at right now."""
     extra = ""
     if status:
         extra += f'<span class="badge s-{x.status.value}">{x.status.value.replace("_", " ")}</span>'
@@ -243,33 +332,73 @@ def _line(x, vt: str = "", status: bool = False) -> str:
         extra += f'<span class="pill">⎇ {escape(x.branch_name)}</span>'
     name = f' style="view-transition-name:{vt}{x.sequence_id}"' if vt else ""
     return (
-        f'<div class="line" data-id="{escape(x.identifier)}" data-status="{x.status.value}"{name}>'
+        f'<div class="line{" at-work" if working else ""}" data-id="{escape(x.identifier)}" data-status="{x.status.value}"{name}>'
         f"{_link(x, f'<b>{escape(x.identifier)}</b> {escape(x.title)}')}{extra}</div>"
     )
 
 
-def _columns(items) -> str:
-    """Items as one column per status that has any, each a list of compact lines."""
+def _board_statuses(items) -> list:
+    """The columns of a board: every stage, empty or not, and cancelled only when something is."""
+    cancelled = any(x.status == WorkItemStatus.CANCELLED for x in items)
+    return [s for s in STATUS_ORDER if s != WorkItemStatus.CANCELLED or cancelled]
+
+
+def _in_status(items, status) -> list:
+    return sorted((x for x in items if x.status == status), key=lambda x: (PRIORITY_ORDER.index(x.priority), x.sequence_id))
+
+
+def _kanban(items, colour: dict, running=(), module_name=None) -> str:
+    """A kanban board of cards: one column per status with its item count and estimated hours, and a +
+    on the columns a new item may start in. Cards can be dragged to another column; running names the
+    items an agent is working on; module_name (module id to name) is what the board filter matches."""
+    statuses = _board_statuses(items)
     cols = []
-    for status in STATUS_ORDER:
-        group = sorted((x for x in items if x.status == status), key=lambda x: (PRIORITY_ORDER.index(x.priority), x.sequence_id))
-        if not group:
-            continue
-        lines = [_line(x, vt="l") for x in group]
+    for status in statuses:
+        group = _in_status(items, status)
+        hours = sum(x.estimate or 0 for x in group)
+        on = " on" if status == WorkItemStatus.IN_PROGRESS else ""
+        label = status.value.replace("_", " ")
+        add = (
+            f'<button type="button" class="add" data-open="new-item" data-new-status="{status.value}" '
+            f'aria-label="New item in {label}" title="New item in {label}">+</button>'
+        ) if status in INITIAL_STATUSES else ""
+        notes = "".join(
+            _note(x, colour[x.module_id], vt="b", drag=True, agent=x.identifier in running,
+                  module=(module_name or {}).get(x.module_id, "no module"))
+            for x in group
+        )
+        cols.append(
+            f'<div class="panel col" data-status="{status.value}"><div class="head{on}">{label}'
+            f'<small>{len(group)}{f" · {_hours(hours)}" if hours else ""}</small>{add}</div>'
+            f'<div class="body">{notes}</div></div>'
+        )
+    return f'<div class="kanban" style="--n:{len(statuses)}">{"".join(cols)}</div>'
+
+
+def _columns(items, running=()) -> str:
+    """Items as one column per status, each a list of compact lines. running names the items an agent is
+    working on."""
+    if not items:
+        return '<p class="empty">No items</p>'
+    cols = []
+    for status in _board_statuses(items):
+        group = _in_status(items, status)
+        lines = [_line(x, vt="l", working=x.identifier in running) for x in group]
         on = " on" if status == WorkItemStatus.IN_PROGRESS else ""
         cols.append(
             f'<div class="panel"><div class="head{on}">{status.value.replace("_", " ")}<small>{len(group)}</small></div>'
             f'<div class="body">{"".join(lines)}</div></div>'
         )
-    return f'<div class="cols">{"".join(cols)}</div>' if cols else '<p class="empty">No items</p>'
+    return f'<div class="cols" style="--n:{len(cols)}">{"".join(cols)}</div>'
 
 
-def render_item(project, item, module=None, cycle=None, parent=None, children=(), needs=(), unblocks=(), history=()) -> str:
-    """Live detail page of one work item for `nod serve`: facts, description, epic, children, dependencies,
-    and the recorded status history with the time each finished stage took."""
+def render_item(project, item, module=None, cycle=None, parent=None, children=(), needs=(), unblocks=(), history=(),
+                modules=(), cycles=(), can_delegate: bool = False, agent: dict | None = None) -> str:
+    """Live detail page of one work item for `nod serve`. On top its status, the moves allowed and Edit;
+    below, one tab at a time: facts and description, the epic's children and the dependencies, the
+    recorded status history, and the agent."""
     x = item
     facts = [
-        ("Status", f'<span class="badge s-{x.status.value}">{x.status.value.replace("_", " ")}</span>'),
         ("Type", x.type.value),
         ("Priority", x.priority.value.replace("_", " ")),
         ("Module", escape(module.name) if module else '<span class="dim">none</span>'),
@@ -302,47 +431,48 @@ def render_item(project, item, module=None, cycle=None, parent=None, children=()
     rows = "".join(f"<dt>{label}</dt><dd>{value}</dd>" for label, value in facts)
     description = f'<div class="prose">{escape(x.description)}</div>' if x.description else '<p class="empty">No description</p>'
 
-    def listing(number, title, group):
-        if not group:
-            return ""
+    def listing(title, group):
         done = sum(1 for g in group if g.status == WorkItemStatus.DONE)
         return (
-            f'<h2><span class="chip">{number:02d}</span>{title}</h2>'
-            f'<div class="panel"><div class="head">{done}/{len(group)} done</div>'
+            f'<div class="panel"><div class="head">{title}<small>{done}/{len(group)} done</small></div>'
             f'<div class="body">{"".join(_line(g, status=True) for g in group)}</div></div>'
         )
 
-    groups = [(t, g) for t, g in (("Children", children), ("Needs first", needs), ("Unblocks", unblocks)) if g]
-    lists = "".join(listing(i, title, group) for i, (title, group) in enumerate(groups, start=2))
+    panels = [("overview", "Overview", "", (
+        f'<div class="two"><div class="panel"><div class="head">Facts</div><div class="body"><dl class="facts">{rows}</dl></div></div>'
+        f'<div class="panel"><div class="head">Description</div><div class="body">{description}</div></div></div>'
+    ))]
+    related = [(t, g) for t, g in (("Children", children), ("Needs first", needs), ("Unblocks", unblocks)) if g]
+    if related:
+        panels.append(("related", "Related", str(sum(len(g) for _, g in related)),
+                       f'<div class="related">{"".join(listing(t, g) for t, g in related)}</div>'))
     if history:
         moves = "".join(
             f'<div class="line"><b>{c.at.strftime("%Y-%m-%d %H:%M:%S")} UTC</b> {_move_text(c)}</div>' for c in reversed(history)
         )
-        lists += (
-            f'<h2><span class="chip">{len(groups) + 2:02d}</span>History</h2>'
-            f'<div class="panel"><div class="head">{len(history)} moves<small>newest first</small></div><div class="body">{moves}</div></div>'
-        )
+        panels.append(("history", "History", str(len(history)), (
+            f'<div class="panel"><div class="head">{len(history)} moves<small>newest first</small></div>'
+            f'<div class="body">{moves}</div></div>'
+        )))
+    if can_delegate or agent:
+        panels.append(("agent", "Agent", "running" if agent and agent["running"] else "", agent_panel(x, can_delegate, agent)))
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <title>{escape(x.identifier)} · {escape(x.title)}</title>
 <style>{CSS}</style></head>
 <body><div class="page">
-<div class="crumbs"><a href="/">← {escape(project.identifier)} live</a></div>
+{nav_bar(project, cycles, modules, f"/cycle/{cycle.slug}" if cycle else "/unplanned")}
 <h1 data-id="{escape(x.identifier)}" data-status="{x.status.value}"><span class="chip">{escape(x.identifier)}</span> {escape(x.title)}</h1>
-<h2><span class="chip">01</span>Details</h2>
-<div class="two">
-<div class="panel"><div class="head">Facts</div><div class="body"><dl class="facts">{rows}</dl></div></div>
-<div class="panel"><div class="head">Description</div><div class="body">{description}</div></div>
-</div>
-{lists}
+{item_bar(x, modules, cycles, working=bool(agent and agent["running"]))}
+{tabs(panels)}
 <footer>Source: nod · {escape(project.name)}</footer>
 </div>{LIVE_SCRIPT}</body></html>
 """
 
 
-def render_dashboard(project, cycles, items, modules, current=None, activity=(), worked=None) -> str:
-    """Live overview for `nod serve`: what is in progress now, every cycle with its
-    progress, and the items of each open cycle by status."""
+def render_dashboard(project, cycles, items, modules, current=None, activity=(), worked=None, running=()) -> str:
+    """Live overview for `nod serve`: what is in progress now, every cycle with its progress, the items
+    of the current cycle by status, and the latest moves folded away."""
     colour = {m.id: NOTE_COLOURS[i % len(NOTE_COLOURS)] for i, m in enumerate(modules)}
     cycles = sorted(cycles, key=lambda c: (c.start_date or "9999-99-99", c.name))
     cycle_name = {c.id: c.name for c in cycles}
@@ -350,7 +480,7 @@ def render_dashboard(project, cycles, items, modules, current=None, activity=(),
     unplanned = [x for x in items if x.cycle_id is None]
 
     doing = "".join(
-        _note(x, colour.get(x.module_id, "#fff"), cycle_name.get(x.cycle_id, "no cycle"), vt="n")
+        _note(x, colour.get(x.module_id, "#fff"), cycle_name.get(x.cycle_id, "no cycle"), vt="n", agent=x.identifier in running)
         for x in items if x.status == WorkItemStatus.IN_PROGRESS
     )
     now = f'<div class="board">{doing}</div>' if doing else '<p class="empty">Nothing in progress</p>'
@@ -379,15 +509,11 @@ def render_dashboard(project, cycles, items, modules, current=None, activity=(),
     if not cycles:
         rows.append('<p class="empty">No cycles yet: nod cycle add "Sprint 1" --start 2026-10-01 --end 2026-10-14</p>')
 
-    # items per cycle: the current one first, finished cycles only through their link above
-    open_ = [c for c in cycles if c.status in (CycleStatus.ACTIVE, CycleStatus.UPCOMING) or (current and c.id == current.id)]
-    open_.sort(key=lambda c: not (current and c.id == current.id))
-    sections = [
-        f'<h2><span class="chip">{i:02d}</span><a href="/cycle/{c.slug}">{escape(c.name)}</a></h2>{_columns(of[c.id])}'
-        for i, c in enumerate(open_, start=2)
-    ]
-    if unplanned:
-        sections.append(f'<h2><span class="chip">{len(open_) + 2:02d}</span><a href="/unplanned">No cycle</a></h2>{_columns(unplanned)}')
+    # items by status for the current cycle only: every other cycle is a click away, in its row or in the bar
+    board = (
+        f'<h2><span class="chip">02</span><a href="/cycle/{current.slug}">{escape(current.name)}</a></h2>'
+        f"{_columns(of.get(current.id, []), running)}"
+    ) if current else ""
 
     # newest first; each row keeps its own transition name, so a new move pushes the older ones down
     feed = "".join(
@@ -395,69 +521,80 @@ def render_dashboard(project, cycles, items, modules, current=None, activity=(),
         f"{c.at.strftime('%H:%M:%S')} UTC · {escape(c.identifier)} · {_move_text(c)}</a>"
         for c in reversed(activity)
     )
+    newest = f"{activity[-1].at.strftime('%H:%M')} UTC · {escape(activity[-1].identifier)} · {_move_text(activity[-1])}" if activity else ""
 
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <title>{escape(project.identifier)} · live</title>
 <style>{CSS}</style></head>
 <body><div class="page">
+{nav_bar(project, cycles, modules, "/")}
 <h1>{escape(project.identifier)} / Live</h1>
 <div class="meta"><span class="chip">{len(items)} items</span>{escape(project.name)} · {today()} UTC{f" · cycle time {average}" if (average := _cycle_time(items, worked)) else ""}</div>
 <h2><span class="chip">00</span>Now</h2>
 {now}
 <h2><span class="chip">01</span>Cycles</h2>
 {"".join(rows)}
-{"".join(sections)}
-<div id="feed">{feed}</div>
+{board}
+<details id="d-activity" class="fold"><summary><h2><span class="chip">{3 if current else 2:02d}</span>Activity<small>{newest}</small></h2></summary>
+<div class="panel"><div class="head">Latest moves<small>UTC, newest first</small></div><div class="body" id="feed">{feed or '<span class="empty">No moves recorded yet</span>'}</div></div>
+</details>
 <footer>Source: nod · {escape(project.name)}</footer>
 </div>{LIVE_SCRIPT}</body></html>
 """
 
 
-def render_cycle(project, cycle, items, modules, live: bool = False) -> str:
-    """live adds a link home, a Now section (in progress cards) and self reload, for `nod serve`."""
+def render_cycle(project, cycle, items, modules, live: bool = False, real: bool = True, running=(), cycles=()) -> str:
+    """The printable report of one cycle: its figures, then its cards to cut out. live makes it the
+    cycle's page in `nod serve` instead: the bar on top, the figures, the cycle's status, dates and
+    description, then a filterable kanban board (one column per status), and self reload. real is False
+    for the stand in that holds the items in no cycle; running names the items an agent is working on;
+    cycles feed the bar's links."""
     module_name = {m.id: m.name for m in modules}
     items = sorted(items, key=lambda x: (STATUS_ORDER.index(x.status), PRIORITY_ORDER.index(x.priority), x.sequence_id))
-    live_items = [x for x in items if x.status != WorkItemStatus.CANCELLED]
-    total_h = sum(x.estimate or 0 for x in live_items)
-    done = [x for x in live_items if x.status == WorkItemStatus.DONE]
-    done_h = sum(x.estimate or 0 for x in done)
-    pct = _pct(items)
-
-    def stat(head, value, hl=False):
-        return f'<div class="panel"><div class="head">{head}</div><div class="body"><span class="big{" hl" if hl else ""}">{value}</span></div></div>'
-
-    by_status = [
-        (s.value.replace("_", " "), sum(1 for x in items if x.status == s), sum(x.estimate or 0 for x in items if x.status == s))
-        for s in STATUS_ORDER
-    ]
-    busiest = max(by_status, key=lambda r: r[1])[0] if items else None
     module_ids = list(dict.fromkeys(x.module_id for x in items))
-    by_module = [
-        (module_name.get(mid, "no module"), sum(1 for x in items if x.module_id == mid), sum(x.estimate or 0 for x in items if x.module_id == mid))
-        for mid in module_ids
-    ]
-
     # one sticky note colour per module, in the order modules first appear
     note_colour = {mid: NOTE_COLOURS[i % len(NOTE_COLOURS)] for i, mid in enumerate(module_ids)}
+    summary = _summary(cycle, items, module_name, note_colour, live)
+    dates = f"{cycle.start_date or '?'} to {cycle.end_date or '?'}"
+    description = f'<p class="dim">{escape(cycle.description)}</p>' if cycle.description else ""
+
+    if live:
+        # the legend doubles as module filters
+        chips = "".join(
+            f'<button type="button" data-filter="{escape(module_name.get(mid, "no module"))}">'
+            f'<span style="background:{note_colour[mid]}"></span>{escape(module_name.get(mid, "no module"))}</button>'
+            for mid in module_ids
+        )
+        tools = (
+            '<label class="filter"><input type="search" id="filter" placeholder="Filter cards" '
+            f'aria-label="Filter cards by text, module or priority" autocomplete="off"></label><div class="legend">{chips}</div>'
+        ) if items else ""
+        board = _kanban(items, note_colour, running, module_name) if items else '<p class="empty">No items in this cycle</p>'
+        release = (
+            f'<div class="release"><span class="badge c-{cycle.status.value}">{cycle.status.value}</span>'
+            f"<b>{escape(dates)}</b>{description}{cycle_form(cycle)}</div>"
+        ) if real else ""
+        return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>{escape(project.identifier)} · {escape(cycle.name)}</title>
+<style>{CSS}</style></head>
+<body><div class="page">
+{nav_bar(project, cycles, modules, f"/cycle/{cycle.slug}" if real else "/unplanned", pin=cycle if real else None)}
+<h1>{escape(project.identifier)} / {escape(cycle.name)}</h1>
+{summary}
+{release}
+{f'<div class="tools">{tools}</div>' if tools else ""}
+{board}
+<footer>Source: nod · {escape(project.name)}</footer>
+</div>{LIVE_SCRIPT}</body></html>
+"""
+
     legend = "".join(
         f'<span style="background:{note_colour[mid]}"></span>{escape(module_name.get(mid, "no module"))}'
         for mid in module_ids
     )
-
-    def note(x):
-        return _note(x, note_colour[x.module_id], vt="b" if live else "")
-
-    board = f'<div class="legend">{legend}</div><div class="board">{"".join(note(x) for x in items)}</div>'
-    dates = f"{cycle.start_date or '?'} to {cycle.end_date or '?'}"
-    now = ""
-    if live:
-        doing = "".join(_note(x, note_colour[x.module_id], vt="n") for x in items if x.status == WorkItemStatus.IN_PROGRESS)
-        now = '<div class="crumbs"><a href="/">← all cycles</a></div><h2><span class="chip">00</span>Now</h2>' + (
-            f'<div class="board">{doing}</div>' if doing else '<p class="empty">Nothing in progress</p>'
-        )
-    description = f'<p class="dim">{escape(cycle.description)}</p>' if cycle.description else ""
-
+    board = f'<div class="legend">{legend}</div><div class="board">{"".join(_note(x, note_colour[x.module_id]) for x in items)}</div>'
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <title>{escape(project.identifier)} · {escape(cycle.name)}</title>
@@ -466,18 +603,11 @@ def render_cycle(project, cycle, items, modules, live: bool = False) -> str:
 <h1>{escape(project.identifier)} / {escape(cycle.name)}</h1>
 <div class="meta"><span class="chip">{escape(dates)}</span>{cycle.status.value} · generated {today()}</div>
 {description}
-{now}
+
 <h2><span class="chip">01</span>Summary</h2>
-<div class="stats">
-{stat("Items", len(live_items))}{stat("Estimate", _hours(total_h))}{stat("Done", _hours(done_h) if total_h else len(done))}{stat("Complete", f"{pct}%", hl=True)}
-</div>
-<h2><span class="chip">02</span>Breakdown</h2>
-<div class="meters">
-<div class="panel"><div class="head">Status<small>items, hours</small></div><div class="body">{_meters(by_status, busiest)}</div></div>
-<div class="panel"><div class="head">Modules<small>items, hours</small></div><div class="body">{_meters(by_module, None)}</div></div>
-</div>
-<h2><span class="chip">03</span>Cards</h2>
+{summary or '<p class="empty">No items</p>'}
+<h2><span class="chip">02</span>Cards</h2>
 {board}
 <footer>Source: nod · {escape(project.name)}</footer>
-</div>{LIVE_SCRIPT if live else ""}</body></html>
+</div></body></html>
 """

@@ -38,6 +38,9 @@ def test_live_dashboard_follows_changes(tmp_path):
         assert before.count(">current<") == 1 and 'href="/unplanned"' in before
         assert "100% · 1/1 done · 0 doing" in before
         assert all(x in before for x in ("NOD-1", "NOD-2", "NOD-3"))
+        # items by status for the current cycle only; the others are a click away
+        assert "view-transition-name:l2" in before
+        assert "view-transition-name:l1" not in before and "view-transition-name:l3" not in before
         assert "&lt;script&gt;alert" in before and "<script>alert" not in before
 
         assert run("task", "set", "NOD-2", "--status", "in_progress", "--branch", "feat/x", cwd=root).returncode == 0
@@ -50,12 +53,16 @@ def test_live_dashboard_follows_changes(tmp_path):
 
         status, page = get(server, "/cycle/sprint-1")
         assert status == 200 and "NOD-2" in page and "NOD-1" not in page and 'href="/"' in page
+        # the cycle page is a kanban: every stage is a column, the card sits in the one it is in
+        columns = page[page.index('class="kanban"'):].split('class="panel col"')[1:]
+        assert [c[c.index(">", c.index("head")) + 1:c.index("<small>")] for c in columns] == ["backlog", "todo", "in progress", "hold", "done"]
+        assert ['data-id="NOD-2"' in c for c in columns] == [False, False, True, False, False]
         status, page = get(server, "/unplanned")
         assert status == 200 and "NOD-1" in page and "NOD-2" not in page
         assert get(server, "/cycle/nope")[0] == 404
 
         # every item links to its own page: facts, description, epic, children, dependencies
-        assert after.count('class="item-link" href="/item/NOD-2"') == 2
+        assert after.count('class="item-link" draggable="false" href="/item/NOD-2"') == 2
         assert "· NOD-2 · todo → in progress</a>" in after, "the feed is the recorded history"
         run("task", "add", "Epic", "--type", "epic", "--description", "Line one\n<b>two</b>", cwd=root)
         run("task", "set", "NOD-1", "--parent", "NOD-4", cwd=root)

@@ -1,0 +1,238 @@
+/* Interactive layer of `nod serve`. The page skeleton and the printable report share the
+   inline styles in report.py; everything here needs the script in app.js to make sense.
+   The server links this file after those styles, so a rule here wins a tie. */
+
+/* ---------- controls ---------- */
+button, input, select, textarea { font: inherit; color: inherit; }
+button { border: 1.5px solid var(--ink); background: #fff; padding: 5px 12px; font-weight: 700;
+  text-transform: uppercase; font-size: 11px; letter-spacing: .02em; cursor: pointer;
+  transition: transform .08s ease, box-shadow .08s ease, background .12s ease; }
+button:hover { background: var(--accent-soft); }
+button:active { transform: translate(1px, 1px); }
+button.primary { background: var(--accent); box-shadow: 3px 3px 0 var(--ink); }
+button.primary:hover { background: #f5d970; }
+button.primary:active { transform: translate(3px, 3px); box-shadow: none; }
+button[aria-busy="true"] { opacity: .55; pointer-events: none; }
+button:focus-visible, input:focus-visible, textarea:focus-visible, a:focus-visible {
+  outline: 2.5px solid var(--ink); outline-offset: 2px; }
+kbd { border: 1px solid var(--ink); padding: 0 4px; margin-left: 6px; font: inherit; font-size: 10px; background: #fff; }
+
+input, textarea { border: 1.5px solid var(--ink); background: #fff; padding: 6px 8px; width: 100%; }
+input:focus, textarea:focus { background: var(--accent-soft); }
+textarea { resize: vertical; min-height: 72px; line-height: 1.5; }
+::placeholder { color: var(--muted); }
+
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px 16px; align-items: end; }
+.fields label { display: block; font-size: 11px; text-transform: uppercase; color: var(--muted); letter-spacing: .02em; }
+.fields label > input, .fields label > textarea, .fields label > .select { margin-top: 4px; color: var(--ink); text-transform: none; font-size: 13px; }
+.fields .wide { grid-column: 1 / -1; }
+.form-foot { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
+.moves, .tools { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.tools { margin: 18px 0 16px; }
+
+/* ---------- the bar on top of every page ---------- */
+.page { --py: 40px; --px: 48px; padding: var(--py) var(--px); }
+#nav { position: sticky; top: 0; z-index: 10; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+  margin: calc(-1 * var(--py)) calc(-1 * var(--px)) 28px; padding: 12px var(--px);
+  background: var(--paper); border-bottom: 1.5px solid var(--ink); view-transition-name: nav; }
+::view-transition-group(nav) { z-index: 1; }  /* cards moving during a refresh pass under the bar */
+#nav a { text-decoration: none; }
+#nav .home { background: var(--accent); padding: 2px 8px; font-weight: 700; font-size: 15px; }
+#nav .links { display: flex; flex-wrap: wrap; gap: 4px; flex: 1; }
+#nav .links a { padding: 3px 8px; border: 1.5px solid transparent; font-size: 11px; font-weight: 700; text-transform: uppercase; }
+#nav .links a:hover { border-color: var(--ink); }
+#nav .links a[aria-current] { border-color: var(--ink); background: var(--accent-soft); }  /* where you are */
+#nav #live { position: static; }
+.find { position: relative; flex: 0 1 240px; }
+.find kbd { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); margin: 0; pointer-events: none;
+  color: var(--muted); border-color: var(--muted); }
+.find input:not(:placeholder-shown) + kbd { display: none; }
+
+/* ---------- item page: status and moves on top, then one tab at a time ---------- */
+.item-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 16px 0 28px; }
+/* the status is a state, not a button: heavier, and apart from the moves it allows */
+.item-bar > .badge { font-size: 12px; line-height: 24px; padding: 0 10px; border-width: 2.5px; text-transform: uppercase; }
+.item-bar > .badge.s-in_progress::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 6px;
+  border-radius: 50%; background: var(--ink); animation: pulse 1.4s ease-in-out infinite; }
+/* the moves wrap as one group when they do not fit beside the status, never into a column */
+.item-bar .moves { flex: 1 1 auto; padding-left: 14px; border-left: 1.5px solid var(--muted); }
+.item-bar > [data-open] { margin-left: auto; }
+.tabs { display: flex; margin-bottom: 20px; border-bottom: 2.5px solid var(--ink); overflow-x: auto; scrollbar-width: none; }
+.tabs [role="tab"] { padding: 8px 16px; border: 1.5px solid transparent; border-bottom: none; font-weight: 700;
+  text-transform: uppercase; text-decoration: none; white-space: nowrap; }
+.tabs [role="tab"] small { margin-left: 8px; font-weight: 400; color: var(--muted); text-transform: none; }
+.tabs [role="tab"]:hover { background: var(--accent-soft); }
+.tabs [aria-selected="true"], .tabs [aria-selected="true"]:hover { background: var(--accent); border-color: var(--ink); }
+.tabs [aria-selected="true"] small { color: var(--ink); }
+[role="tabpanel"] { display: grid; gap: 16px; }
+[role="tabpanel"][hidden], .note[hidden] { display: none; }
+.related { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; align-items: start; }
+
+/* ---------- folded sections: the heading opens and closes what is under it ---------- */
+.fold > summary { list-style: none; cursor: pointer; }
+.fold > summary::-webkit-details-marker { display: none; }
+.fold > summary h2::after { content: ""; width: 8px; height: 8px; border-right: 2.5px solid var(--ink);
+  border-bottom: 2.5px solid var(--ink); transform: rotate(-45deg); transition: transform .15s ease; }
+.fold[open] > summary h2::after { transform: translateY(-3px) rotate(45deg); }
+.fold > summary h2 small { font-size: 11px; font-weight: 400; color: var(--muted); text-transform: none; }
+.fold > summary:hover h2 { background: var(--accent-soft); }
+.fold > summary:focus-visible { outline: none; }
+.fold > summary:focus-visible h2 { outline: 2.5px solid var(--ink); outline-offset: 2px; }
+
+/* ---------- cycle page: its figures, then the cycle itself, then its board ---------- */
+.split > i:hover { outline: 2px solid var(--ink); outline-offset: 1px; }
+.release { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-top: 32px; padding-top: 16px;
+  border-top: 2.5px solid var(--ink); }
+.release .badge { font-size: 12px; line-height: 22px; padding: 0 8px; text-transform: uppercase; }
+.release .badge.c-active { background: var(--accent); }
+.release p { flex: 1 1 260px; margin: 0; }
+.release [data-open] { margin-left: auto; }
+.summary + .tools { margin-top: 32px; }
+
+/* ---------- select: our own listbox over a hidden native select ---------- */
+.select { position: relative; }
+.select-button { width: 100%; display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  text-align: left; text-transform: none; font-weight: 400; font-size: 13px; letter-spacing: 0; padding: 6px 8px; background: #fff; }
+.select-button::after { content: ""; width: 7px; height: 7px; border-right: 2px solid var(--ink); border-bottom: 2px solid var(--ink);
+  transform: translateY(-2px) rotate(45deg); transition: transform .15s ease; flex: none; }
+.select.open .select-button { background: var(--accent-soft); }
+.select.open .select-button::after { transform: translateY(2px) rotate(225deg); }
+.select-button:active { transform: none; }
+.select-list { position: absolute; z-index: 5; top: calc(100% - 1.5px); left: 0; right: 0; margin: 0; padding: 4px; list-style: none;
+  border: 1.5px solid var(--ink); background: #fff; box-shadow: 4px 4px 0 var(--ink); max-height: 244px; overflow: auto;
+  transform-origin: top; animation: drop .12s ease-out; }
+.select-list li { display: flex; align-items: center; gap: 8px; padding: 6px 8px; cursor: pointer; font-size: 13px;
+  text-transform: none; color: var(--ink); }
+.select-list li::before { content: ""; width: 9px; height: 9px; border: 1.5px solid var(--ink); flex: none; }
+.select-list li[aria-selected="true"]::before { background: var(--ink); }
+.select-list li[aria-selected="true"] { font-weight: 700; }
+.select-list li.active { background: var(--accent); }
+@keyframes drop { from { opacity: 0; transform: scaleY(.92); } }
+
+/* ---------- modal ---------- */
+dialog.modal { border: 1.5px solid var(--ink); padding: 0; width: min(620px, calc(100vw - 32px)); color: var(--ink); background: var(--paper);
+  box-shadow: 10px 10px 0 var(--ink); overflow: visible; font: inherit; }
+dialog.modal::backdrop { background: rgba(17, 17, 17, .5); }
+dialog.modal[open] { animation: rise .18s cubic-bezier(.2, .8, .2, 1); }
+dialog.modal[open]::backdrop { animation: fade .18s ease-out; }
+@keyframes rise { from { opacity: 0; transform: translateY(14px); } }
+@keyframes fade { from { opacity: 0; } }
+.modal header { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px 10px 18px;
+  border-bottom: 1.5px solid var(--ink); background: var(--accent); }
+.modal h3 { margin: 0; font-size: 15px; text-transform: uppercase; letter-spacing: .02em; }
+.modal .x { border: none; background: transparent; font-size: 20px; line-height: 1; padding: 2px 8px; }
+.modal .x:hover { background: var(--ink); color: var(--accent); }
+.modal .fields { padding: 18px; grid-template-columns: 1fr 1fr; }
+.modal footer { display: flex; justify-content: flex-end; gap: 10px; padding: 12px 18px 16px; margin: 0; border-top: 1px solid #ddd;
+  color: inherit; font-size: inherit; text-transform: none; }
+
+/* ---------- messages ---------- */
+#toast { position: fixed; left: 50%; bottom: 24px; z-index: 30; max-width: min(640px, 86vw); padding: 9px 16px;
+  border: 1.5px solid var(--ink); box-shadow: 5px 5px 0 var(--ink); font-weight: 700;
+  transform: translate(-50%, 24px); opacity: 0; pointer-events: none; transition: transform .2s cubic-bezier(.2, .8, .2, 1), opacity .2s ease; }
+#toast.on { transform: translate(-50%, 0); opacity: 1; }
+#toast.error { background: var(--ink); color: #fff; box-shadow: 5px 5px 0 var(--accent); }
+#toast.ok { background: var(--accent); color: var(--ink); }
+
+/* ---------- kanban: filter, legend chips, quick add, drag and drop ---------- */
+.kanban, .cols { grid-template-columns: repeat(var(--n), minmax(0, 1fr)); }
+.tools .filter { flex: 0 1 260px; }
+.tools .legend { flex: 1; display: flex; flex-wrap: wrap; gap: 4px; margin: 0; }
+.legend button { display: inline-flex; align-items: center; padding: 3px 8px; border-color: transparent; background: none; font-weight: 400;
+  white-space: nowrap; }
+.legend button:hover { border-color: var(--ink); background: none; }
+.legend button[aria-pressed="true"] { border-color: var(--ink); background: var(--accent-soft); font-weight: 700; }
+.col > .head { display: flex; align-items: center; }
+.col > .head small { flex: 1; }
+.col > .head .add { padding: 0 7px; font-size: 14px; line-height: 18px; }
+.kanban .note { cursor: grab; transition: transform .12s ease, box-shadow .12s ease; }
+.kanban .note:hover { transform: translate(-1px, -1px); box-shadow: 3px 3px 0 var(--ink); outline: none; }
+.kanban .note.dragging { opacity: .35; }
+.col.over > .body { outline: 3px dashed var(--ink); outline-offset: -3px; background: var(--accent-soft); }
+.col.no > .body { opacity: .45; }  /* a column this card may not move to */
+
+/* ---------- an agent at work: in progress is a status, this is someone on it right now ---------- */
+.at-work { position: relative; }
+.at-work::after { content: ""; position: absolute; inset: -4px; pointer-events: none;
+  background: linear-gradient(90deg, var(--ink) 50%, transparent 0) 0 0 / 10px 2px repeat-x,
+    linear-gradient(90deg, var(--ink) 50%, transparent 0) 0 100% / 10px 2px repeat-x,
+    linear-gradient(0deg, var(--ink) 50%, transparent 0) 0 0 / 2px 10px repeat-y,
+    linear-gradient(0deg, var(--ink) 50%, transparent 0) 100% 0 / 2px 10px repeat-y;
+  animation: march .7s linear infinite; }
+@keyframes march { to { background-position: 10px 0, -10px 100%, 0 -10px, 100% 10px; } }
+.line.at-work::after { inset: -3px -6px; }
+.note.at-work:hover, .line.at-work:hover { outline: none; }  /* the marching border already frames it */
+
+/* ---------- chat panel ---------- */
+#chat-toggle { position: fixed; right: 20px; bottom: 20px; z-index: 20; }
+#chat { position: fixed; top: 0; right: 0; bottom: 0; z-index: 25; width: min(440px, 100vw); display: flex; flex-direction: column;
+  background: var(--paper); border-left: 1.5px solid var(--ink); box-shadow: -8px 0 0 rgba(17, 17, 17, .12); animation: slide-in .2s cubic-bezier(.2, .8, .2, 1); }
+#chat[hidden] { display: none; }
+@keyframes slide-in { from { transform: translateX(100%); } }
+#chat header { display: flex; justify-content: space-between; align-items: center; padding: 10px 10px 10px 16px;
+  border-bottom: 1.5px solid var(--ink); background: var(--accent); }
+#chat header h3 { margin: 0; font-size: 15px; text-transform: uppercase; letter-spacing: .02em; }
+#chat header span { display: flex; gap: 6px; align-items: center; }
+#chat .x { border: none; background: transparent; font-size: 20px; line-height: 1; padding: 2px 8px; }
+#chat .x:hover { background: var(--ink); color: var(--accent); }
+#chat-log { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; background: #f6f5f0; }
+#chat-log:not(:has(.msg:not(.working)))::before { content: "Ask about the board, or tell the agent what to do."; color: var(--muted); margin: auto; text-align: center; }
+.msg { max-width: 92%; padding: 8px 11px; border: 1.5px solid var(--ink); background: #fff; white-space: pre-wrap; overflow-wrap: anywhere;
+  line-height: 1.5; animation: rise .16s ease-out; }
+.msg.user { align-self: flex-end; background: var(--accent); box-shadow: 3px 3px 0 var(--ink); }
+.msg.assistant { align-self: flex-start; }
+.msg.tool { align-self: flex-start; border: none; border-left: 3px solid var(--muted); background: transparent; color: var(--muted);
+  font-size: 11px; padding: 2px 8px; max-height: 5.4em; overflow: hidden; }
+.msg.error { align-self: stretch; max-width: 100%; background: var(--ink); color: #fff; }
+.msg.working { align-self: flex-start; border-style: dashed; color: var(--muted); text-transform: uppercase; font-size: 11px; }
+.msg.working::after { content: " \25CF \25CF \25CF"; animation: pulse 1.2s ease-in-out infinite; }
+.msg[hidden] { display: none; }
+#chat-form { padding: 12px 14px 14px; border-top: 1.5px solid var(--ink); background: var(--paper); }
+#chat-form .form-foot { margin-top: 8px; }
+/* the page makes room for the panel instead of hiding under it */
+@media (min-width: 1100px) { body:has(#chat:not([hidden])) { margin-right: 440px; } }
+body:has(#chat:not([hidden])) #toast { left: calc(50% - 220px); }
+
+pre.log { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 12px; max-height: 320px; overflow: auto; }
+
+/* ---------- narrow windows and phones ---------- */
+@media (max-width: 900px) {
+  .page { --py: 16px; --px: 16px; margin: 0; border: none; }
+  h1 { font-size: 22px; }
+  h2 { margin-top: 28px; }
+  .board { grid-template-columns: 1fr 1fr; }
+  .summary, .two, .cols { grid-template-columns: 1fr; }
+  .mod { grid-template-columns: 100px minmax(0, 1fr) auto; }
+  .facts { grid-template-columns: 110px 1fr; }
+  .cycle { grid-template-columns: 1fr auto; }
+  .cycle .track { grid-column: 1 / -1; order: 1; }
+  /* the board scrolls sideways, a column at a time */
+  .kanban { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: minmax(240px, 80vw);
+    overflow-x: auto; scroll-snap-type: x mandatory; padding-bottom: 6px; }
+  .kanban > .col { scroll-snap-align: start; }
+  .note { min-height: 0; }  /* the tall card is for cutting out of paper */
+  .find { flex: 1 1 120px; }
+  .tools .filter { flex: 1 1 100%; }
+}
+@media (max-width: 560px) {
+  .modal .fields, .board { grid-template-columns: 1fr; }
+  kbd { display: none; }  /* no keyboard to press them on */
+  /* the bar: home, find and new item on top, then the cycles with the live badge */
+  #nav .links { order: 1; flex: 1 1 60%; }
+  #nav #live { order: 2; }
+  /* the item: status and Edit on top, the moves under them */
+  .item-bar .moves { order: 1; padding-left: 0; border-left: none; }
+  .tabs [role="tab"] { padding: 8px 10px; }
+  /* a module: name and figures, its bar under them */
+  .mod { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 14px; }
+  .mod .label { justify-self: start; padding: 4px 8px; }
+  .mod .lane { grid-column: 1 / -1; order: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  dialog.modal[open], dialog.modal[open]::backdrop, .select-list, #chat, .msg, .at-work::after { animation: none; }
+  button, #toast, .kanban .note, .fold > summary h2::after { transition: none; }
+}
+@media print {
+  #toast, dialog, form, #nav, .item-bar, .tabs, .tools, [data-open], #chat, #chat-toggle { display: none; }
+  [role="tabpanel"][hidden] { display: grid; }  /* paper gets every tab */
+}

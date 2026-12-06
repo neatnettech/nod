@@ -101,19 +101,46 @@ def depends(source: str, target: str):
 @app.command()
 def serve(
     cycle: str = typer.Argument(None, help="Cycle to mark as current; default is the active one, else the one running today."),
-    port: int = typer.Option(8765, "--port"),
+    port: int = typer.Option(None, "--port", help="Default 8765, or a free port when 8765 is taken."),
     open_: bool = typer.Option(False, "--open", help="Open the page in the browser."),
+    agent: str = typer.Option(
+        None, "--agent",
+        help="Command that works on an item delegated from the page. It runs in this folder with the item "
+             "as its last argument. Default: Claude Code, allowed to run nod commands and read.",
+    ),
+    chat: str = typer.Option(
+        None, "--chat",
+        help='Command behind the chat panel, a Claude Code CLI such as "claude" or "claude --permission-mode acceptEdits". '
+             "nod adds -p, your message, stream-json output and the session flags. "
+             "Default: Claude Code, allowed to run nod commands and read.",
+    ),
+    no_agent: bool = typer.Option(False, "--no-agent", help="No chat panel and no delegating: the server starts no process."),
 ):
-    """Serve a live, read only dashboard on localhost: in progress now, cycles, items per cycle."""
-    from nod.cli.live import make_server
+    """Serve a live dashboard on localhost: in progress now, cycles, a kanban per cycle, item pages
+    you can edit, and with --agent a button that hands an item to an agent."""
+    from nod.cli.live import agent_commands, make_server
     session, _ = require_project()
     session.close()
+    agent, chat = agent_commands(agent, chat, off=no_agent)
+    def bind(p):
+        return make_server(
+            create_session_factory(db_path()), p, cycle, agent=agent, log_dir=db_path().parent / "agents", chat=chat,
+        )
+
     try:
-        server = make_server(create_session_factory(db_path()), port, cycle)
+        server = bind(port or 8765)
     except OSError as exc:
-        raise typer.BadParameter(f"Cannot listen on port {port}: {exc}")
+        if port:  # a port asked for by name must be that port
+            raise typer.BadParameter(f"Cannot listen on port {port}: {exc}")
+        server = bind(0)  # 8765 taken, maybe by another project: let the OS pick
     url = f"http://127.0.0.1:{server.server_port}/"
     console.print("Serving", url, "(Ctrl C to stop)", style="green")
+    if chat or agent:
+        console.print("Agent chat:", chat or "off")
+        console.print("Agent delegate:", agent or "off")
+        console.print("Pages of this server can start these commands. Turn that off with --no-agent.")
+    else:
+        console.print("Agent: off" + ("" if no_agent else " (claude not found on PATH)"))
     if open_:
         import webbrowser
         webbrowser.open(url)

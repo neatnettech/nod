@@ -71,6 +71,7 @@ def test_pages_show_history_and_worked_time(tmp_path):
         home = get(server)[1]
         assert "cycle time avg 4h over 1, worked 2h" in home
         assert "13:00:00 UTC · NOD-1 · in progress → done" in home and 'id="feed"' in home
+        assert 'id="d-activity"' in home and ">Activity<small>13:00 UTC · NOD-1 · in progress → done</small>" in home, "folded, newest move shown"
         page = get(server, "/item/NOD-1")[1]
         assert "<dt>Time in progress</dt><dd>2h</dd>" in page and "<dt>Time hold</dt><dd>2h</dd>" in page
         assert "History" in page and "2026-10-10 12:00:00 UTC</b> hold → in progress" in page
