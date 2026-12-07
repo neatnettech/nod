@@ -174,7 +174,8 @@ def reply_form(item) -> str:
     return (
         f'<form class="reply" data-action="reply" data-id="{escape(item.identifier)}"><div class="fields">'
         + _field("Reply", '<textarea name="message" rows="2" required placeholder="Goes on the item as your comment, '
-                 'labelled from-owner: the lead routes it at its next tick."></textarea>', wide=True)
+                 'labelled from-owner, for the lead to route at its next tick; on an item waiting on you, as your answer, '
+                 'A (owner)."></textarea>', wide=True)
         + '</div><div class="form-foot"><button class="primary">Reply</button></div></form>'
     )
 
@@ -185,18 +186,18 @@ def command(text: str) -> str:
 
 
 def _run(item, run: dict, can_resume: bool) -> str:
-    """One agent run: who, its live state and nod's, its summary; then the way to talk to it: attach to a busy one,
-    send a message to one that is idle or ended."""
+    """One agent run: who, its live state and nod's, its summary; then the way to talk to it: attach to a live one
+    (busy, idle or waiting), send a message to one that has ended."""
     name = run["name"] or run["role"]
     started = run["started_at"].strftime("%Y-%m-%d %H:%M UTC")
     ended = f' · ended {run["ended_at"].strftime("%Y-%m-%d %H:%M UTC")}' if run["ended_at"] else ""
     head = (
         f'<div class="run-head"><b>{escape(name)}</b><span class="badge">{escape(run["role"])}</span>'
-        f'<span class="badge live{" busy" if run["busy"] else ""}">{escape(run["state"])}</span>'
+        f'<span class="badge live{" alive" if run["alive"] else ""}">{escape(run["state"])}</span>'
         f'<small>nod: {escape(run["status"])} · session {escape(run["session"])} · started {started}{ended}</small></div>'
     )
     summary = f'<p class="prose">{escape(run["summary"])}</p>' if run["summary"] else ""
-    if run["busy"]:
+    if run["alive"]:
         talk = command(run["attach"])
     elif can_resume:
         talk = (

@@ -213,7 +213,7 @@ body:has(#chat:not([hidden])) #toast { left: calc(50% - 220px); }
 .run-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 8px; }
 .run-head small { color: var(--muted); flex-basis: 100%; }
 .badge.live { text-transform: none; }
-.badge.live.busy { background: var(--accent); }
+.badge.live.alive { background: var(--accent); }
 .run .prose { margin: 8px 0 0; font-size: 13px; }
 .run form { margin-top: 10px; }
 .cmd { display: flex; align-items: center; gap: 8px; margin-top: 10px; }

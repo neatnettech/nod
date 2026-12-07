@@ -530,8 +530,8 @@ def render_item(project, item, module=None, cycle=None, parent=None, children=()
             f'<div class="panel"><div class="head">{len(history)} moves<small>newest first</small></div>'
             f'<div class="body">{moves}</div></div>'
         )))
-    busy = sum(1 for r in runs if r["busy"])
-    panels.append(("team", "Team", f"{busy} busy" if busy else str(len(runs)) if runs else "",
+    alive = sum(1 for r in runs if r["alive"])
+    panels.append(("team", "Team", f"{alive} live" if alive else str(len(runs)) if runs else "",
                    team_panel(x, runs, assignee, can_resume, can_delegate, agent)))
     if spec:
         panels.append(("spec", "Spec", escape(x.spec_ref), _spec_panel(spec)))

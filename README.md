@@ -367,7 +367,8 @@ any item by id or title (`/`).
   * Timeline: the item's activity, oldest first, each line under its actor's badge (owner, lead, spec,
     a role or a module name); comments are logged with the write that makes them, so they come in
     with the rest. A reply box closes it: your words go on the item as your comment and the item gets
-    the `from-owner` label, which the lead routes at its next tick
+    the `from-owner` label, which the lead routes at its next tick. On an item labelled `waiting-owner`
+    the comment starts with `A (owner): `, the answer the lead looks for after the last question
   * Related: the epic's children and the dependencies
   * History: the status moves with the time each finished stage took
   * Team: who has the item and every agent run on it (see Agent runs above), each with its live status
@@ -375,7 +376,7 @@ any item by id or title (`/`).
   * Spec, when the item has a spec ref the spec tree defines: its requirement (status, release, depends,
     Done when) or its capability, and the prose of the capability file
 * `/inbox` lists every item labelled `waiting-owner`, each with its latest `Q (owner):` comment and a
-  reply box
+  reply box, whose reply goes on the item as the answer, `A (owner): `
 
 The pages also act. Drag a card to another column (columns it may not move to dim
 while you drag), move the focused card with Shift+Arrow, or use the move buttons on an
@@ -408,9 +409,9 @@ the chat panel and the agent runs, and `nod serve --no-agent` turns both off:
   the server's memory: it survives moving between pages, not a restart
 * the agent runs in each item's Team tab, with the status `claude agents --json --all`
   gives each session: busy, idle, waiting (and on what), or ended when Claude Code no
-  longer lists it. A busy or waiting run offers its `claude attach` command, copied with
-  one click: a message would start a copy of a session at work. An idle or ended run
-  offers a message box: the message resumes the session in the background,
+  longer lists it. A live run, busy, idle or waiting, offers its `claude attach` command,
+  copied with one click: a message would start a copy of a live session. Only an ended
+  run offers a message box: the message resumes the session in the background,
   `claude --bg --resume <session> "<message>"`, in the folder it ran in and with
   `NOD_ACTOR` set to its role; the line `Sent to <name>: <message>` goes on the item as
   yours, and the run is reopened. Without Claude Code the runs show nod's own run status

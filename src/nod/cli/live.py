@@ -34,9 +34,11 @@ MAX_BODY = 64 * 1024
 # the labels of the team protocol the pages act on: the owner wrote on the item (the lead routes it at its next
 # tick), and a question waits on the owner
 FROM_OWNER, WAITING_OWNER = "from-owner", "waiting-owner"
-QUESTION = "Q (owner)"  # how a question to the owner starts
-# what `claude agents` says of a session at work or waiting on a prompt: a message would start a copy, so attach
-BUSY = ("busy", "waiting")
+QUESTION, ANSWER = "Q (owner)", "A (owner)"  # how a question to the owner starts, and the owner's answer to it
+# A live session: what `claude agents` says of one at work, idle at its prompt or waiting on one, and nod's own run
+# statuses that may still be one. A message to a live session would start a copy of it, so the page offers attach;
+# only an ended session gets a message.
+ALIVE, ALIVE_RUNS = ("busy", "idle", "waiting"), (RunStatus.RUNNING, RunStatus.IDLE)
 LIMIT = 600  # characters of a message kept in its line on the item, as the team's history hooks keep them
 TEAM_OFF = "Claude Code is off for this server: no claude on PATH, or nod serve --no-agent."
 
@@ -149,7 +151,7 @@ class Team:
         return {x["sessionId"]: x for x in listed if isinstance(x, dict) and isinstance(x.get("sessionId"), str)}
 
     def resume(self, run: dict, text: str, cwd: str | None) -> None:
-        """Continue an idle or ended session in the background with a message, in the folder it ran in when
+        """Continue an ended session in the background with a message, in the folder it ran in when
         Claude Code still lists it. NOD_ACTOR names its role, so what it writes to nod is under its own name."""
         folder = cwd if cwd and Path(cwd).is_dir() else self.root
         try:
@@ -168,19 +170,19 @@ class Team:
 
 
 def run_view(run: dict, live: dict | None) -> dict:
-    """A run as the pages show it. state: what Claude Code says of the session (busy, idle, waiting and why), ended
-    when it no longer lists it, nod's own run status without the CLI. busy: a message would start a copy instead of
-    reaching it, so the page offers attach. cwd: the folder the session runs in, when listed."""
+    """A run as the pages show it. state: what Claude Code says of the session (busy, idle, waiting and why, or how a
+    finished one ended), ended when it no longer lists it, nod's own run status without the CLI. alive: the session
+    still runs, so the page offers attach rather than a message. cwd: the folder the session ran in, when listed."""
     entry = None if live is None else live.get(run["session"])
     if live is None:
-        state, busy = run["status"], run["status"] == RunStatus.RUNNING
+        state, alive = run["status"], run["status"] in ALIVE_RUNS
     elif entry is None:
-        state, busy = "ended", False
+        state, alive = "ended", False
     else:
         status = str(entry.get("status") or "unknown")
-        state, busy = status + (f": {entry['waitingFor']}" if entry.get("waitingFor") else ""), status in BUSY
+        state, alive = status + (f": {entry['waitingFor']}" if entry.get("waitingFor") else ""), status in ALIVE
     attach = shlex.join(["claude", "attach", run["name"] or run["session"]])
-    return run | {"state": state, "busy": busy, "attach": attach, "cwd": entry and entry.get("cwd")}
+    return run | {"state": state, "alive": alive, "attach": attach, "cwd": entry and entry.get("cwd")}
 
 
 def _operand(text: str) -> str:
@@ -456,8 +458,12 @@ def apply(
         except ValueError as exc:
             raise ValidationError(str(exc)) from None
         return {}
-    if action == "reply":  # the owner's words on the item, for the lead to route
-        services.comment(ref, _text(data, "message") or "", actor=actor)
+    if action == "reply":  # the owner's words on the item, for the lead to route; on an item waiting on the owner, the answer
+        text = (_text(data, "message") or "").strip()
+        item = services.items.get(services.project.id, ref)
+        if text and item and WAITING_OWNER in services.label_names().get(item.id, []) and not text.startswith(ANSWER):
+            text = f"{ANSWER}: {text}"  # the lead looks for an A line after the last Q
+        services.comment(ref, text, actor=actor)
         services.label_task(ref, add=[FROM_OWNER], actor=actor)
         return {}
     if action == "hand":  # Hand to team: the lead picks the item up at its next tick; its status stays
@@ -465,7 +471,7 @@ def apply(
             services.comment(ref, note, actor=actor)
         services.label_task(ref, add=[FROM_OWNER], actor=actor)
         return {}
-    if action == "resume":  # a message to an idle or ended run: resumes its session and reopens the run
+    if action == "resume":  # a message to an ended run: resumes its session and reopens the run
         run = services.find_run(_text(data, "session") or "")
         if run is None or run["item"] != ref.upper():
             raise NotFoundError(f"{ref.upper()} has no run with that session.")
@@ -474,10 +480,10 @@ def apply(
             raise ValidationError("A message cannot be empty.")
         if team is None or not team.claude:
             raise ValidationError(TEAM_OFF)
-        # ponytail: two messages sent at once can both find the run idle and resume it twice (Claude Code then starts a
+        # ponytail: two messages sent at once can both find the run ended and resume it twice (Claude Code then starts a
         # copy and says so); a lock per session if that ever bites
         view = run_view(run, team.live())
-        if view["busy"]:
+        if view["alive"]:
             raise ValidationError(f"{run['name'] or run['session']} is {view['state']}: attach to it with {view['attach']}")
         team.resume(run, text, view["cwd"])
         services.comment(run["item"], f"Sent to {run['name'] or run['session']}: {_clip(text)}", actor=actor)

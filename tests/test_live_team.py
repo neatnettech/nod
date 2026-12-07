@@ -45,6 +45,8 @@ def team(tmp_path, monkeypatch):
         ("run", "set", "s-idle", "--status", "idle"),
         ("run", "add", "NOD-2", "--role", "docs", "--session", "s-done"),
         ("run", "set", "s-done", "--status", "done", "--summary", "Docs written"),
+        ("run", "add", "NOD-2", "--role", "review", "--session", "s-old", "--name", "NOD-2 review"),
+        ("run", "set", "s-old", "--status", "done"),
         ("run", "add", "NOD-6", "--role", "tech", "--session", "s-other"),
         ("task", "set", "NOD-2", "--assignee", "NOD-2 backend"),
         ("task", "label", "NOD-2", "--add", "waiting-owner"),
@@ -63,8 +65,9 @@ def team(tmp_path, monkeypatch):
     (bin_ / "claude").chmod(0o755)
     (bin_ / "agents.json").write_text(json.dumps([
         {"sessionId": "s-busy", "name": "NOD-2 backend", "kind": "background", "status": "busy", "cwd": str(root)},
-        {"sessionId": "s-idle", "name": "NOD-2 test", "kind": "background", "status": "idle", "cwd": str(bin_)},
-    ]))  # s-done is not listed: that session has ended
+        {"sessionId": "s-idle", "name": "NOD-2 test", "kind": "background", "status": "idle", "cwd": str(root)},
+        {"sessionId": "s-old", "name": "NOD-2 review", "kind": "background", "status": "completed", "cwd": str(bin_)},
+    ]))  # s-busy and s-idle are live; s-old has ended (--all lists finished sessions too), s-done is gone from the list
     monkeypatch.setenv("PATH", f"{bin_}{os.pathsep}{os.environ['PATH']}")
     servers = []
 
@@ -102,13 +105,15 @@ def test_the_item_page_shows_the_timeline_the_assignee_the_runs_and_the_spec(tea
     assert 'data-action="reply" data-id="NOD-2"' in timeline, "the reply box closes the timeline"
     assert "<dt>Assignee</dt><dd>NOD-2 backend</dd>" in page and '<span class="badge">waiting-owner</span>' in page
 
-    # each run with Claude Code's word on it: attach to the busy one, a message to the idle and the ended one
+    # each run with Claude Code's word on it: attach to a live one, busy or idle, a message only to an ended one
     runs = page[page.index('id="p-team"'):]
-    assert 'class="badge live busy">busy<' in runs and "nod: running" in runs
-    assert "claude attach &#x27;NOD-2 backend&#x27;" in runs and 'data-copy="claude attach &#x27;NOD-2 backend&#x27;"' in runs
-    assert 'class="badge live">idle<' in runs and 'class="badge live">ended<' in runs and "Docs written" in runs
+    assert 'class="badge live alive">busy<' in runs and "nod: running" in runs and 'href="#team"' in page
+    assert 'class="badge live alive">idle<' in runs and "<small>2 live</small>" in page
+    for name in ("NOD-2 backend", "NOD-2 test"):
+        assert f'<code>claude attach &#x27;{name}&#x27;</code><button type="button" data-copy="claude attach &#x27;{name}&#x27;">' in runs
+    assert 'class="badge live">ended<' in runs and 'class="badge live">completed<' in runs and "Docs written" in runs
     resumable = [x.split('"')[0] for x in runs.split('name="session" value="')[1:]]
-    assert resumable == ["s-idle", "s-done"], "no message box for a busy run: a message would start a copy"
+    assert resumable == ["s-done", "s-old"], "a message to a live session would start a copy of it"
     assert 'data-action="hand" data-id="NOD-2"' in runs and 'data-action="delegate"' not in runs
 
     # the spec section the item implements: the ref and the file in the facts, the requirement and its prose in a tab
@@ -125,8 +130,9 @@ def test_the_item_page_shows_the_timeline_the_assignee_the_runs_and_the_spec(tea
 def test_without_claude_code_the_runs_show_nods_own_status(team):
     page = get(team.start(claude=False), "/item/NOD-2")[1]
     runs = page[page.index('id="p-team"'):]
-    assert 'class="badge live busy">running<' in runs and 'class="badge live">idle<' in runs and 'class="badge live">done<' in runs
-    assert "claude attach" in runs, "a running one can still be attached from a terminal"
+    assert 'class="badge live alive">running<' in runs and 'class="badge live alive">idle<' in runs
+    assert 'class="badge live">done<' in runs
+    assert runs.count("<code>claude attach") == 2, "a running or idle one can still be attached from a terminal"
     assert 'name="session"' not in runs, "nothing to resume a run with"
     assert team.calls() == [], "Claude Code is never asked"
     get(team.start(), "/item/NOD-6")
@@ -135,20 +141,30 @@ def test_without_claude_code_the_runs_show_nods_own_status(team):
 
 def test_a_reply_adds_the_comment_and_the_label_as_the_owner(team):
     server = team.start()
-    assert post(server, {"action": "reply", "identifier": "NOD-2", "message": "Yes, ship it"}, token(server)) == (200, {})
+    assert post(server, {"action": "reply", "identifier": "NOD-2", "message": " Yes, ship it"}, token(server)) == (200, {})
     item = show(team.root, "NOD-2")
-    assert item["comments"][-1]["author"] == "owner" and item["comments"][-1]["body"] == "Yes, ship it"
+    assert item["comments"][-1]["author"] == "owner" and item["comments"][-1]["body"] == "A (owner): Yes, ship it", (
+        "an item waiting on the owner gets the answer the lead looks for after the last Q"
+    )
     assert "from-owner" in item["labels"] and "waiting-owner" in item["labels"], "the lead clears waiting-owner, not the page"
-    assert events(item)[-2:] == [("comment", "owner", {"body": "Yes, ship it"}), ("label_added", "owner", {"label": "from-owner"})]
+    assert events(item)[-2:] == [
+        ("comment", "owner", {"body": "A (owner): Yes, ship it"}), ("label_added", "owner", {"label": "from-owner"}),
+    ]
+    ok = lines(team.root)[-1]
+    assert {k: ok[k] for k in ("actor", "command", "result", "items", "exit")} == {
+        "actor": "owner", "command": ["nod", "serve", "reply", "NOD-2", "--message", " Yes, ship it"], "result": "ok",
+        "items": ["NOD-2"], "exit": None,
+    }, "a page write is in the journal like a command, with what the page sent"
+
+    post(server, {"action": "reply", "identifier": "NOD-2", "message": "A (owner): the takeover later"}, token(server))
+    post(server, {"action": "reply", "identifier": "NOD-4", "message": "Thanks, looks good"}, token(server))
+    assert show(team.root, "NOD-2")["comments"][-1]["body"] == "A (owner): the takeover later", "never prefixed twice"
+    assert show(team.root, "NOD-4")["comments"][-1]["body"] == "Thanks, looks good", "no question waiting: as typed"
+    assert "from-owner" in show(team.root, "NOD-4")["labels"]
 
     status, refused = post(server, {"action": "reply", "identifier": "NOD-2", "message": " "}, token(server))
-    assert status == 400 and "cannot be empty" in refused["error"]
-    ok, no = lines(team.root)[-2:]
-    assert {k: ok[k] for k in ("actor", "command", "result", "items", "exit")} == {
-        "actor": "owner", "command": ["nod", "serve", "reply", "NOD-2", "--message", "Yes, ship it"], "result": "ok",
-        "items": ["NOD-2"], "exit": None,
-    }, "a page write is in the journal like a command"
-    assert (no["result"], no["message"]) == ("refused", "A comment cannot be empty.")
+    assert status == 400 and "cannot be empty" in refused["error"], "no bare A (owner) line"
+    assert (lines(team.root)[-1]["result"], lines(team.root)[-1]["message"]) == ("refused", "A comment cannot be empty.")
 
     # every page write names its actor: the owner by default, or whoever nod serve --as names
     lead = team.start(actor="lead")
@@ -176,18 +192,18 @@ def test_hand_to_team_adds_the_label_and_never_changes_the_status(team):
     assert 'data-action="hand"' in get(team.start(claude=False, spec_dir=None), "/item/NOD-6")[1], "no process: always offered"
 
 
-def test_a_message_resumes_an_idle_or_ended_run_and_is_logged(team):
+def test_a_message_resumes_an_ended_run_and_is_logged(team):
     server = team.start()
     secret = token(server)
-    message = {"action": "resume", "identifier": "NOD-2", "session": "s-idle", "message": "Fix the PIN;\n rm -rf ~"}
+    message = {"action": "resume", "identifier": "NOD-2", "session": "s-old", "message": "Fix the PIN;\n rm -rf ~"}
     assert post(server, message, secret) == (200, {})
     resumed = [c for c in team.calls() if "--resume" in c["args"]]
-    assert [c["args"] for c in resumed] == [["--bg", "--resume", "s-idle", "Fix the PIN;\n rm -rf ~"]], "one literal argument"
-    assert (resumed[0]["cwd"], resumed[0]["actor"]) == (str(team.bin), "test"), "in its own folder, under its own name"
+    assert [c["args"] for c in resumed] == [["--bg", "--resume", "s-old", "Fix the PIN;\n rm -rf ~"]], "one literal argument"
+    assert (resumed[0]["cwd"], resumed[0]["actor"]) == (str(team.bin), "review"), "in its own folder, under its own name"
     item = show(team.root, "NOD-2")
-    assert item["comments"][-1] == {**item["comments"][-1], "author": "owner", "body": "Sent to NOD-2 test: Fix the PIN; rm -rf ~"}
-    assert next(r for r in item["runs"] if r["session"] == "s-idle")["status"] == "running", "the run is reopened"
-    assert events(item)[-1] == ("run_status", "owner", {"session": "s-idle", "from": "idle", "to": "running"})
+    assert item["comments"][-1] == {**item["comments"][-1], "author": "owner", "body": "Sent to NOD-2 review: Fix the PIN; rm -rf ~"}
+    assert next(r for r in item["runs"] if r["session"] == "s-old")["status"] == "running", "the run is reopened"
+    assert events(item)[-1] == ("run_status", "owner", {"session": "s-old", "from": "done", "to": "running"})
     assert lines(team.root)[-1]["command"][:5] == ["nod", "serve", "resume", "NOD-2", "--session"]
 
     assert post(server, message | {"session": "s-done", "message": "x" * 700}, secret)[0] == 200
@@ -200,8 +216,9 @@ def test_a_message_resumes_an_idle_or_ended_run_and_is_logged(team):
     )
 
     before, said = len(team.calls()), len(show(team.root, "NOD-2")["comments"])
-    status, busy = post(server, message | {"session": "s-busy"}, secret)
-    assert status == 400 and "busy: attach to it with claude attach 'NOD-2 backend'" in busy["error"]
+    for session, says in (("s-busy", "NOD-2 backend is busy"), ("s-idle", "NOD-2 test is idle")):  # live: a copy would start
+        status, live = post(server, message | {"session": session}, secret)
+        assert status == 400 and live["error"].startswith(f"{says}: attach to it with claude attach '{says.split(' is ')[0]}'")
     assert post(server, message | {"session": "s-other"}, secret)[0] == 400, "a run of another item"
     assert post(server, message | {"message": " "}, secret)[0] == 400
     (team.bin / "fail").write_text("")
