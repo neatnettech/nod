@@ -82,7 +82,9 @@ nod init
   `run set`. The name is a member of the project, added on first use and matched exactly
   after that. A project has one member per name: two first uses at the same instant make one
   member (a database from before this rule had its duplicates merged into the oldest when it
-  upgraded). Without `--as` the change has no actor
+  upgraded). `NOD_ACTOR` in the environment is the default for `--as` wherever it exists, so an
+  agent started with `NOD_ACTOR=backend` is named on every write without remembering `--as`; an
+  `--as` given still wins. Without either the change has no actor (`spec sync` acts as `spec`)
 * **Spec refs** tie an item to the requirement it implements: `--spec KIOSK-4` on `task add`
   and `task set` (an empty value clears it). A ref belongs to at most one item of the project,
   so setting one that another item carries is refused. `nod task list --spec KIOSK-4` finds
@@ -264,6 +266,56 @@ nod export --out ~/nod-backups/nod-$(date +%F).json
 ```
 
 In a crontab line, write the `%` as `\%`.
+
+## Operations journal
+
+nod keeps a journal beside the database: `.nod/log/YYYY-MM-DD.jsonl` (the UTC day; with `NOD_DB` it
+sits beside that file). One JSON line per event says who ran what, where, and how it ended, so the
+nightly export plus the journal account for everything since the last backup.
+
+* Logged: every command that writes (`init`; `task add`, `set`, `comment` and `label`; `relate`;
+  `depends`; `run add` and `set`; `module add` and `set`; `cycle add` and `set`; `spec sync --apply`;
+  `import` and `export`), every refused or failed command of any kind with its message, and every
+  migration of the database with its from and to version
+* Reads are not logged, since hooks run `nod run find` on every prompt (a session nod does not know is
+  an answer there, not a failure). `NOD_LOG_READS=1` logs them too
+* Each line is a single append (`O_APPEND`), so lines from processes writing at once never interleave,
+  and nothing rotates. The first write of a day deletes the files older than 90 days. The folder has
+  its own `.gitignore`: the journal belongs to this machine, not to the repository
+* The journal never breaks a command: when it cannot be written (a full disk, a read only folder) the
+  command runs as ever, unlogged
+* Writes made through `nod-mcp` or the `nod serve` pages are not commands and are not in it; a migration
+  they run is
+
+A line, wrapped here:
+
+```json
+{"at": "2026-12-07T12:26:43.464750+00:00", "actor": "lead",
+ "command": ["nod", "task", "set", "NOD-1", "--status", "done", "--as", "lead"], "result": "refused",
+ "message": "Invalid value: NOD-1 cannot go from todo to done. From todo it can go to: backlog, in_progress, cancelled.",
+ "items": ["NOD-1"], "exit": 2, "pid": 80187, "cwd": "/home/me/project", "branch": "feat/kiosk",
+ "nod": "0.2.0", "schema": 7}
+```
+
+* `at`: when, UTC, ISO 8601
+* `actor`: `--as`, else `NOD_ACTOR`, else null (`spec` for `spec sync`, which writes as `spec`)
+* `command`: the arguments as given, each cut to 200 characters
+* `result`: `ok`; `refused`, when nod said no (a bad option, an unknown item, a status move that is not
+  allowed, spec errors); or `error`, when it failed (a crash, a database it cannot read). `message` says
+  why, null when ok
+* `items`: the items the command named or touched, a new item's identifier included
+* `exit`: the exit code. `pid`, `cwd` and `branch` (git; null outside a repository or on a detached head)
+  say where it ran, `nod` is the version and `schema` the database's schema version
+* `migration` `{"from", "to"}` on a migration's line; `sync` `{"plan", "drift"}` on a
+  `spec sync --apply` line, the plan's changes counted by action and the drift counted
+
+```bash
+nod log                          # the journal, newest last
+nod log --since 2026-12-01       # from that UTC day on
+nod log --item NOD-3 --json      # the lines that named or touched NOD-3
+nod log --actor lead --failed    # what lead ran that was refused or failed
+nod log --limit 20               # the last 20
+```
 
 ## Views
 

@@ -1,6 +1,11 @@
+from collections import Counter
+from datetime import date
+from functools import wraps
 from pathlib import Path
 import json
+import os
 import re
+import shlex
 
 import typer
 from rich.console import Console
@@ -11,6 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from nod.application.services import Services, is_overdue, missing_placement
 from nod.domain.enums import ModuleStatus, Priority, WorkItemStatus, WorkItemType
 from nod.domain.errors import NodError
+from nod.infrastructure import journal
 from nod.infrastructure.database import (
     create_schema, create_session_factory, db_path, export_database, import_database,
 )
@@ -35,6 +41,25 @@ _UNITS = {"h": 1, "m": 1 / 60, "d": 8}
 
 AS_HELP = "Who makes this change: a member name, added to the project on first use. Logged with the change."
 SPEC_HELP = "The requirement the item implements, such as KIOSK-4; unique in the project."
+
+# The commands the journal logs whatever their result; spec sync only with --apply. A read is logged when it is
+# refused or fails, or always with NOD_LOG_READS=1.
+WRITES = {
+    "init", "export", "import", "depends", "relate", "module add", "module set", "cycle add", "cycle set",
+    "task add", "task set", "task comment", "task label", "run add", "run set", "spec sync",
+}
+_run: dict = {}  # the running command as the journal sees it: path and params, then whatever it noted
+
+
+def note(**fields) -> None:
+    """Tell the journal more about the running command: the items it touched, or what a deliberate exit means
+    (result and message)."""
+    _run.update(fields)
+
+
+def as_option(default: str | None = None):
+    """The --as option: NOD_ACTOR from the environment, when set, comes before the default."""
+    return typer.Option(default, "--as", envvar="NOD_ACTOR", help=AS_HELP)
 
 
 def require_project():
@@ -75,7 +100,7 @@ def _parse_hours(value: str | None) -> float | None:
 
 
 @app.command()
-def init(identifier: str = typer.Option("NOD", "--identifier"), name: str = typer.Option(None, "--name")):
+def init(prefix: str = typer.Option("NOD", "--identifier"), name: str = typer.Option(None, "--name")):
     """Initialize Nod in the current Git repository."""
     git = GitService(Path.cwd())
     if not git.is_repository():
@@ -87,7 +112,7 @@ def init(identifier: str = typer.Option("NOD", "--identifier"), name: str = type
     if not ProjectRepository(session).get():
         from nod.domain.models import Project
         from uuid import uuid4
-        project = Project(uuid4(), identifier.upper(), name or db.parent.parent.name)
+        project = Project(uuid4(), prefix.upper(), name or db.parent.parent.name)
         ProjectRepository(session).add(project)
         session.commit()
     session.close()
@@ -130,7 +155,7 @@ def import_(file: Path = typer.Argument(..., help="A file written by nod export.
 
 
 @app.command("depends")
-def depends(source: str, target: str, actor: str = typer.Option(None, "--as", help=AS_HELP)):
+def depends(source: str, target: str, actor: str = as_option()):
     """Record that a work item depends on another."""
     session, project = require_project()
     try:
@@ -147,7 +172,7 @@ def relate(
     source: str,
     target: str,
     type_: str = typer.Option("related_to", "--type", help="related_to or duplicates; dependencies go through nod depends."),
-    actor: str = typer.Option(None, "--as", help=AS_HELP),
+    actor: str = as_option(),
 ):
     """Record that a work item is related to, or duplicates, another."""
     session, project = require_project()
@@ -648,7 +673,7 @@ def task_add(
     memory: str = typer.Option(None, "--memory", help="Path to an agent's memory file for this item."),
     parent: str = typer.Option(None, "--parent", help="Epic this item belongs to, e.g. OSS-110."),
     spec: str = typer.Option(None, "--spec", help=SPEC_HELP),
-    actor: str = typer.Option(None, "--as", help=AS_HELP),
+    actor: str = as_option(),
     as_json: bool = typer.Option(False, "--json"),
 ):
     session, project = require_project()
@@ -663,6 +688,7 @@ def task_add(
             branch=branch, from_branch=from_branch, to_branch=to_branch, due=due,
             plan=plan, memory=memory, parent=services.parent(parent), spec=spec, actor=actor,
         )
+        note(items=[result.identifier])
         output(result, as_json)
     except NodError as exc:
         raise typer.BadParameter(str(exc))
@@ -693,7 +719,7 @@ def task_set(
     no_parent: bool = typer.Option(False, "--no-parent", help="Detach the item from its epic."),
     assignee: str = typer.Option(None, "--assignee", help="Member the item is assigned to, added on first use; an empty value clears it."),
     spec: str = typer.Option(None, "--spec", help=SPEC_HELP + " An empty value clears it."),
-    actor: str = typer.Option(None, "--as", help=AS_HELP),
+    actor: str = as_option(),
     as_json: bool = typer.Option(False, "--json"),
 ):
     session, project = require_project()
@@ -721,7 +747,7 @@ def task_set(
 def task_comment(
     identifier: str = typer.Argument(...),
     body: str = typer.Argument(..., help="The comment."),
-    actor: str = typer.Option(None, "--as", help=AS_HELP),
+    actor: str = as_option(),
 ):
     """Comment on a work item."""
     session, project = require_project()
@@ -739,7 +765,7 @@ def task_label(
     identifier: str = typer.Argument(...),
     add: list[str] = typer.Option(None, "--add", help="Label to put on the item, made in the project on first use. Repeatable."),
     remove: list[str] = typer.Option(None, "--remove", help="Label to take off the item. Repeatable."),
-    actor: str = typer.Option(None, "--as", help=AS_HELP),
+    actor: str = as_option(),
 ):
     """Add and remove labels on a work item, then print the labels it carries."""
     session, project = require_project()
@@ -890,7 +916,7 @@ def run_add(
     role: str = typer.Option(..., "--role", help="What the session does on the item, such as backend, test, review or lead."),
     session_id: str = typer.Option(..., "--session", help="The agent's session id, such as Claude Code's."),
     name: str = typer.Option(None, "--name", help='The session name, such as "OSS-412 backend".'),
-    actor: str = typer.Option(None, "--as", help=AS_HELP),
+    actor: str = as_option(),
 ):
     """Record that an agent session works on an item, status running. A session that already has a run reopens it."""
     session, project = require_project()
@@ -907,12 +933,13 @@ def run_set(
     session_id: str = typer.Argument(..., help="The run's session id."),
     status: str = typer.Option(None, "--status", help="running, idle, done, failed or stopped; the last three stamp ended_at."),
     summary: str = typer.Option(None, "--summary", help="What the run did; an empty value clears it."),
-    actor: str = typer.Option(None, "--as", help=AS_HELP),
+    actor: str = as_option(),
 ):
     """Move a run to another status, set its summary, or both."""
     session, project = require_project()
     try:
         run = Services(session, project).set_run(session_id, status=status, summary=summary, actor=actor)
+        note(items=[run["item"]])
         console.print(_run_line(run), style="green")
     except NodError as exc:
         raise typer.BadParameter(str(exc))
@@ -962,20 +989,27 @@ def run_find(
     try:
         session, project = require_project()
     except typer.BadParameter:  # no nod here: no session of ours either
+        note(result="ok")  # an answer, not a failure: hooks ask on every prompt, and reads are not journaled
         raise typer.Exit(1)
     except (NodError, SQLAlchemyError, OSError) as exc:  # locked or broken: not the same as unknown
-        typer.echo(f"nod run find: {exc}", err=True)
-        raise typer.Exit(2)
+        _unreadable(exc)
     try:
         run = Services(session, project).find_run(session_id)
     except (NodError, SQLAlchemyError) as exc:
-        typer.echo(f"nod run find: {exc}", err=True)
-        raise typer.Exit(2)
+        _unreadable(exc)
     finally:
         session.close()
     if run is None:
+        note(result="ok")  # the same answer: a session nod does not know
         raise typer.Exit(1)
     typer.echo(json.dumps(run, indent=2, default=str) if as_json else _run_line(run))
+
+
+def _unreadable(exc: Exception):
+    """run find on a database it cannot read: the reason on stderr and in the journal, exit 2."""
+    note(result="error", message=f"nod run find: {exc}")
+    typer.echo(f"nod run find: {exc}", err=True)
+    raise typer.Exit(2)
 
 
 SPEC_DIR_HELP = "The spec folder, such as docs/spec."
@@ -1015,6 +1049,13 @@ def _change(c: dict) -> str:
         parts = [f"adds the {s}" for s in c["added"]] + [f"replaces the {s}" for s in c["replaced"]]
         return f"{c['kind']} {who} description: {', '.join(parts)}"
     return f"{c['kind']} {who} {c['field']}: {_shown(c['from'])} → {_shown(c['to'])}"
+
+
+def _exit_on_errors(result: dict) -> None:
+    """Exit 1 on errors, after the report printed them; the journal keeps them as the refusal's message."""
+    if result["errors"]:
+        note(result="refused", message="; ".join(result["errors"]))
+        raise typer.Exit(1)
 
 
 def _spec_report(result: dict, as_json: bool) -> None:
@@ -1064,8 +1105,7 @@ def spec_check(
             finally:
                 session.close()
     _spec_report(result, as_json)
-    if result["errors"]:
-        raise typer.Exit(1)
+    _exit_on_errors(result)
     if not as_json:
         console.print("The spec is valid" + (" and nod matches it." if result["plan"] == result["drift"] == [] else "."), style="green")
 
@@ -1074,7 +1114,7 @@ def spec_check(
 def spec_sync(
     directory: Path = typer.Argument(..., help=SPEC_DIR_HELP),
     apply: bool = typer.Option(False, "--apply", help="Write the changes. Without it sync only prints the plan."),
-    actor: str = typer.Option("spec", "--as", help=AS_HELP),
+    actor: str = as_option("spec"),
     as_json: bool = typer.Option(False, "--json"),
 ):
     """Make nod match a spec tree: releases become cycles, areas modules, capabilities epics and requirements items.
@@ -1090,10 +1130,14 @@ def spec_sync(
         finally:
             session.close()
         del result["unmapped"]  # check reports it
+    if apply and result["plan"] is not None:  # the journal's counts: what --apply wrote, or would have on errors
+        note(
+            sync={"plan": dict(Counter(c["action"] for c in result["plan"])), "drift": len(result["drift"])},
+            items=[c[k] for c in result["plan"] + result["drift"] for k in ("item", "target") if c.get(k)],
+        )
     result["applied"] = apply and not result["errors"]
     _spec_report(result, as_json)
-    if result["errors"]:
-        raise typer.Exit(1)
+    _exit_on_errors(result)
     if as_json:
         return
     changes = len(result["plan"]) + len(result["drift"])
@@ -1103,3 +1147,111 @@ def spec_sync(
         console.print(f"Applied {changes} changes" + (f" as {actor}." if actor else "."), style="green")
     else:
         console.print(f"Dry run, nothing written: --apply writes these {changes} changes.")
+
+
+@app.command("log")
+def log_(
+    since: str = typer.Option(None, "--since", help="Only lines from this UTC day on, YYYY-MM-DD."),
+    item: str = typer.Option(None, "--item", help="Only lines that touched this item, e.g. NOD-3."),
+    actor: str = typer.Option(None, "--actor", help="Only lines of this actor."),
+    failed: bool = typer.Option(False, "--failed", help="Only refused and failed commands."),
+    limit: int = typer.Option(None, "--limit", min=1, help="Only the last N lines."),
+    as_json: bool = typer.Option(False, "--json"),
+):
+    """The operations journal in .nod/log, newest last: every write, every refused or failed command and every
+    migration, with who ran it, where and how it ended."""
+    try:
+        day = date.fromisoformat(since) if since else None
+    except ValueError:
+        raise typer.BadParameter(f"--since must be a date, YYYY-MM-DD, got {since!r}.")
+    lines = [
+        x for x in journal.read(db_path(), day)
+        if (not item or item.strip().upper() in (x.get("items") or []))
+        and (not actor or x.get("actor") == actor) and (not failed or x.get("result") != "ok")
+    ][-limit if limit else None:]
+    if as_json:
+        typer.echo(json.dumps(lines, indent=2))
+        return
+    if not lines:
+        console.print("No journal lines.")
+        return
+    table = Table("At (UTC)", "Actor", "Result", "Command", "Items")
+    for x in lines:
+        detail = [shlex.join(x.get("command") or [])]
+        if moved := x.get("migration"):
+            detail.append(f"migration {moved.get('from')} → {moved.get('to')}")
+        if sync := x.get("sync"):
+            detail.append("sync " + ", ".join(f"{k} {v}" for k, v in {**sync.get("plan", {}), "drift": sync.get("drift")}.items()))
+        if x.get("message"):
+            detail.append(x["message"])
+        result = x.get("result") or ""
+        table.add_row(
+            str(x.get("at", ""))[:19].replace("T", " "), x.get("actor") or "",
+            result + (f" (exit {x['exit']})" if x.get("exit") else ""), "\n".join(detail), ", ".join(x.get("items") or []),
+        )
+    console.print(table)
+
+
+def _recorded(path: str, callback):
+    """A command as the journal sees it: its path, and its params as resolved (NOD_ACTOR included)."""
+    @wraps(callback)  # typer reads the signature through it
+    def command(**params):
+        _run.update(path=path, params=params)
+        return callback(**params)
+    return command
+
+
+def _record_every_command() -> None:
+    for group, commands in [("", app), *((g.name, g.typer_instance) for g in app.registered_groups)]:
+        for info in commands.registered_commands:
+            name = info.name or info.callback.__name__.replace("_", "-")
+            info.callback = _recorded(f"{group} {name}".strip(), info.callback)
+
+
+_record_every_command()
+
+
+def main() -> None:
+    """The nod command: runs the CLI, then writes its journal line."""
+    code, failure, crashed = 0, None, False
+    try:
+        app()
+    except SystemExit as exc:
+        code, failure = exc.code, exc.__context__  # typer exits from inside its except: the context is the refusal
+        raise
+    except BaseException as exc:  # a crash: typer's hook prints the traceback once it goes on up
+        code, failure, crashed = 1, exc, True
+        raise
+    finally:
+        _journal(code, failure, crashed)
+
+
+def _journal(code, failure, crashed: bool) -> None:
+    """One line for a command that writes, or that was refused or failed; for a read only with NOD_LOG_READS=1.
+    Never raises: the command has run and its exit code stands."""
+    try:
+        code = code if isinstance(code, int) else int(code is not None)  # sys.exit("text") exits 1
+        params = _run.get("params", {})
+        if crashed:
+            result, message = "error", f"{type(failure).__name__}: {failure}"
+        elif "result" in _run:  # the command said what its exit means
+            result, message = _run["result"], _run.get("message")
+        elif not code:
+            result, message = "ok", None
+        elif hasattr(failure, "format_message"):  # a usage error or a bad parameter, as typer printed it
+            message = failure.format_message()
+            result = "refused" if message else "ok"  # a bare group shows its help: exit 2, no message
+        else:  # an exit nobody explained, say Ctrl C
+            result, message = "refused", None
+        path = _run.get("path")
+        write = path in WRITES and (path != "spec sync" or params.get("apply"))
+        if not write and result == "ok" and os.environ.get("NOD_LOG_READS", "") in ("", "0"):
+            return
+        actor = params["actor"] if "actor" in params else os.environ.get("NOD_ACTOR")
+        items = [params[k].strip().upper() for k in ("identifier", "source", "target") if params.get(k)]
+        journal.append(
+            db_path(), actor=actor or None, result=result, message=message, exit=code,
+            items=list(dict.fromkeys(items + _run.get("items", []))), **{k: _run[k] for k in ("sync",) if k in _run},
+        )
+    except Exception:
+        pass
