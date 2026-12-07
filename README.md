@@ -435,6 +435,10 @@ pip install -e ".[dev]"
 pytest
 ```
 
+The CLI tests shell out to `nod`. The test setup puts the scripts folder of the Python
+running pytest first on `PATH`, so they test this checkout even when another `nod`, such
+as a pipx install, comes first on yours.
+
 To watch the dashboard move, `python scripts/sandbox.py` builds a throwaway project in
 `tmp/sandbox` (modules, three cycles, an epic, dependencies), serves it, opens the
 browser and plays a scripted sprint: two agents picking up work, a blocked item, the
