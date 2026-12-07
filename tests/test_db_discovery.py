@@ -1,15 +1,20 @@
 from pathlib import Path
 from uuid import uuid4
 import json
+import sqlite3
 import subprocess
 
 import pytest
+import typer
+from sqlalchemy.exc import OperationalError
 
 from nod.application.services import Services
+from nod.cli.app import require_project
 from nod.domain.models import Project
 from nod.infrastructure.database import create_schema, create_session_factory, db_path
 from nod.infrastructure.repositories import ProjectRepository
 from nod.mcp.server import service
+from test_runs_spec_export import error
 
 
 def run(*args, cwd: Path):
@@ -93,3 +98,43 @@ def test_create_task_recovers_from_a_stale_sequence(tmp_path, monkeypatch):
     assert len(calls) == 2
     assert [x.identifier for x in services.items.list(project.id)] == ["NOD-1", "NOD-2"]
     session.close()
+
+
+def test_a_corrupt_database_says_why_not_that_nod_is_not_initialized(tmp_path, monkeypatch):
+    """Only a missing file is not initialized: one nod cannot read exits 2 with SQLite's reason, logged as an error."""
+    git("init", cwd=tmp_path)
+    assert run("init", cwd=tmp_path).returncode == 0
+    db = db_path(tmp_path)
+    db.write_bytes(b"<<<<<<< ours\n" * 400)  # a merge conflict in a committed nod.db, say
+    for args in (("board",), ("task", "add", "Lost"), ("run", "find", "--session", "s-1")):
+        result = run(*args, cwd=tmp_path)
+        assert (result.returncode, result.stdout) == (2, ""), args  # run find: 1 would mean an unknown session
+        assert error(result) == f"Cannot read {db}: file is not a database", args
+    logged = [json.loads(line) for path in sorted((db.parent / "log").glob("*.jsonl")) for line in path.read_text().splitlines()]
+    assert [(x["command"][1], x["result"]) for x in logged[1:]] == [("board", "error"), ("task", "error"), ("run", "error")]
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(RuntimeError) as raised:
+        service()
+    assert str(raised.value) == f"Cannot read {db}: file is not a database"
+
+
+def test_a_locked_database_says_it_is_locked(tmp_path, monkeypatch, capsys):
+    """SQLite gives up on a lock after the busy timeout, 10 s, so the lock is raised where a real one surfaces:
+    opening the database."""
+    git("init", cwd=tmp_path)
+    assert run("init", cwd=tmp_path).returncode == 0
+    monkeypatch.chdir(tmp_path)
+
+    def locked(db):
+        raise OperationalError("PRAGMA journal_mode=WAL", {}, sqlite3.OperationalError("database is locked"))
+
+    monkeypatch.setattr("nod.cli.app.create_session_factory", locked)
+    monkeypatch.setattr("nod.mcp.server.create_session_factory", locked)
+    monkeypatch.setattr("nod.cli.app._run", {})  # what this command tells the journal stays with this test
+    with pytest.raises(typer.Exit) as exited:
+        require_project()
+    assert exited.value.exit_code == 2
+    assert capsys.readouterr().err == f"Cannot read {db_path()}: database is locked\n"
+    with pytest.raises(RuntimeError) as raised:
+        service()
+    assert str(raised.value) == f"Cannot read {db_path()}: database is locked"

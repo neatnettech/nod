@@ -67,13 +67,17 @@ def require_project():
     db = db_path()
     if not db.exists():
         raise typer.BadParameter("Nod is not initialized. Run `nod init` first.")
-    factory = create_session_factory(db)
-    session = factory()
+    session = None
     try:
+        session = create_session_factory(db)()
         project = ProjectRepository(session).get()
-    except SQLAlchemyError:
-        session.close()
-        raise typer.BadParameter("Nod is not initialized. Run `nod init` first.")
+    except SQLAlchemyError as exc:  # the file is there: locked, corrupt or a schema this nod cannot read
+        if session is not None:
+            session.close()
+        message = f"Cannot read {db}: {getattr(exc, 'orig', None) or exc}"
+        note(result="error", message=message)  # a failure, not a refusal
+        typer.echo(message, err=True)
+        raise typer.Exit(2)  # as run find documents: its exit 1 means a session nod does not know
     if not project:
         session.close()
         raise typer.BadParameter("Nod is not initialized. Run `nod init` first.")
