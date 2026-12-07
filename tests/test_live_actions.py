@@ -127,7 +127,7 @@ def test_move_edit_create_and_cycle_from_the_page(live):
     assert '<dialog id="edit-item" class="modal"' in page and 'data-action="update"' in page
     assert "Now with &lt;b&gt;text&lt;/b&gt;</textarea>" in page
     assert 'role="tablist"' in page and 'href="#history"' in page and 'id="p-history" role="tabpanel"' in page
-    assert 'href="#agent"' not in page, "no Agent tab without an agent command"
+    assert 'href="#team"' in page and 'data-action="delegate"' not in page, "Hand to team always, a one shot agent only with --agent"
 
     # what the search box offers: every item, read only, and only to a local page
     status, body = get(server, "/items.json")

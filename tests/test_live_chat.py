@@ -120,11 +120,12 @@ def test_a_running_answer_can_be_stopped_and_failures_are_shown(chat):
 def test_agent_is_on_by_default_and_no_agent_revokes_it(monkeypatch):
     from nod.cli import live
     monkeypatch.setattr(live.shutil, "which", lambda name: f"/usr/bin/{name}")
-    agent, talk = live.agent_commands(None, None)
-    assert talk == live.DEFAULT_AGENT and agent == live.DEFAULT_AGENT + " -p"
+    agent, talk, claude = live.agent_commands(None, None)
+    assert talk == live.DEFAULT_AGENT and claude == "/usr/bin/claude"
+    assert agent is None, "Hand to team replaced the one shot agent: it runs only when given"
     assert "Bash(nod:*)" in talk and "acceptEdits" not in talk and "skip-permissions" not in talk, "the default cannot edit files"
-    assert live.agent_commands("mine -p", None) == ("mine -p", live.DEFAULT_AGENT), "an explicit command replaces only its default"
-    assert live.agent_commands("mine -p", "mine", off=True) == (None, None), "--no-agent wins over everything"
+    assert live.agent_commands("mine -p", None) == ("mine -p", live.DEFAULT_AGENT, "/usr/bin/claude"), "an explicit command replaces only its default"
+    assert live.agent_commands("mine -p", "mine", off=True) == (None, None, None), "--no-agent wins over everything"
     monkeypatch.setattr(live.shutil, "which", lambda name: None)
-    assert live.agent_commands(None, None) == (None, None), "no Claude Code installed, nothing to turn on"
-    assert live.agent_commands(None, "other") == (None, "other")
+    assert live.agent_commands(None, None) == (None, None, None), "no Claude Code installed, nothing to turn on"
+    assert live.agent_commands(None, "other") == (None, "other", None)
