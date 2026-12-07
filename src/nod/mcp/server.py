@@ -12,12 +12,14 @@ def service():
     db = db_path()
     if not db.exists():
         raise RuntimeError("Nod is not initialized in this repository.")
-    session = create_session_factory(db)()
+    session = None
     try:
+        session = create_session_factory(db)()
         project = ProjectRepository(session).get()
-    except SQLAlchemyError:
-        session.close()
-        raise RuntimeError("Nod is not initialized in this repository.")
+    except SQLAlchemyError as exc:  # the file is there: locked, corrupt or a schema this nod cannot read
+        if session is not None:
+            session.close()
+        raise RuntimeError(f"Cannot read {db}: {getattr(exc, 'orig', None) or exc}") from exc
     if not project:
         session.close()
         raise RuntimeError("Nod is not initialized in this repository.")

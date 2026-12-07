@@ -13,6 +13,11 @@ worktree and subdirectory shares that one database; set `NOD_DB` to use a
 different file. Humans drive it through a focused CLI, coding agents drive
 the same state through an MCP server.
 
+Where that file does not exist, nod says it is not initialized. A file that is
+there but cannot be read (locked, corrupt, or a schema this nod cannot read)
+is reported with SQLite's reason instead: the CLI exits 2, an MCP tool returns
+the error.
+
 ## Install
 
 ```bash
@@ -154,7 +159,7 @@ nod run find --session "$SESSION_ID" --json
 * `run list` shows the runs oldest first, cut by `--item` and `--status`
 * `run find` prints the run of one session with its item and role. A session nod does not
   know, or a repository without nod, exits 1 with nothing on stdout, so a hook can test it
-  on every prompt
+  on every prompt; a database it cannot read exits 2 with the reason on stderr
 * Every run write is logged on its item with the `--as` actor (see Activity above).
   `run list --json`, `run find --json` and the `runs` of `task show --json` give runs the
   same shape: `{item, role, session, name, status, started_at, ended_at, summary}`
