@@ -5,7 +5,7 @@ from datetime import date, datetime, timezone
 from uuid import UUID, uuid4
 
 import networkx as nx
-from sqlalchemy import select
+from sqlalchemy import and_, literal_column, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from nod.domain.enums import (
@@ -21,7 +21,15 @@ from nod.domain.enums import (
 from nod.domain.errors import DependencyCycleError, NotFoundError, ValidationError
 
 from nod.domain.models import Cycle, Module, StatusChange, WorkItem
-from nod.infrastructure.models import ActivityModel, WorkItemModel, WorkItemRelationModel
+from nod.infrastructure.models import (
+    ActivityModel,
+    CommentModel,
+    LabelModel,
+    MemberModel,
+    WorkItemLabelModel,
+    WorkItemModel,
+    WorkItemRelationModel,
+)
 
 
 def due_date(value: str | None) -> str | None:
@@ -161,7 +169,7 @@ class Services:
         self.session.commit()
         return cycle
 
-    def create_task(self, title: str, description=None, type_=WorkItemType.TASK, priority=Priority.MEDIUM, module=None, cycle=None, estimate=None, status=None, branch=None, from_branch=None, to_branch=None, due=None, plan=None, memory=None, parent=None):
+    def create_task(self, title: str, description=None, type_=WorkItemType.TASK, priority=Priority.MEDIUM, module=None, cycle=None, estimate=None, status=None, branch=None, from_branch=None, to_branch=None, due=None, plan=None, memory=None, parent=None, actor=None):
         if not title.strip():
             raise ValidationError("Task title cannot be empty.")
         status = work_item_status(status) if status else WorkItemStatus.TODO
@@ -191,8 +199,9 @@ class Services:
             )
             self.items.add(item)
             try:
-                self.session.flush()  # the item row first: the log entry points at it
-                self._record(item, None, status, now)
+                self.session.flush()  # the item row first: the log entries point at it
+                self._log(item, "created", {"title": item.title, "type": item.type.value}, actor, now)
+                self._log(item, "status", {"from": None, "to": status.value}, actor, now)
                 self.session.commit()
                 return item
             except IntegrityError:
@@ -204,11 +213,10 @@ class Services:
         self, identifier: str, title=None, description=None, append=None,
         status=None, priority=None, module=None, cycle=None, branch=None, estimate=None,
         from_branch=None, to_branch=None, due=None, completed=None, plan=None, memory=None,
-        parent=None, clear_parent: bool = False, started=None,
+        parent=None, clear_parent: bool = False, started=None, assignee=None, actor=None,
     ):
-        item = self.items.get(self.project.id, identifier)
-        if not item:
-            raise NotFoundError(f"Work Item not found: {identifier}")
+        item = self._item(identifier)
+        before = self._shown(item)
         if title is not None:
             item.title = title.strip()
         if description is not None:
@@ -216,7 +224,7 @@ class Services:
         if append is not None:
             item.description = ((item.description or "").rstrip() + "\n\n" + append.strip()).strip()
         if status is not None:
-            self._move(item, work_item_status(status))
+            self._move(item, work_item_status(status), actor)
         if priority is not None:
             item.priority = Priority(priority)
         if module is not None:
@@ -253,11 +261,214 @@ class Services:
             item.memory_path = memory or None
         if estimate is not None:
             item.estimate = estimate
+        if assignee is not None:
+            member = self._member(assignee)
+            item.assignee_id = UUID(member) if member else None
         self.items.update(item)
+        after = self._shown(item)
+        asked = {
+            "title": title, "description": description, "priority": priority, "module": module, "cycle": cycle,
+            "estimate": estimate, "branch": branch, "from_branch": from_branch, "to_branch": to_branch, "due": due,
+            # only stamps given by hand: the ones a move sets belong to its status event
+            "started_at": started, "completed_at": completed, "plan": plan, "memory": memory,
+            "parent": parent or clear_parent or None, "assignee": assignee,
+        }
+        for field, value in asked.items():
+            # a description event says what was set; text appended after it is an event of its own
+            new = (description or None) if field == "description" else after[field]
+            if value is not None and before[field] != new:
+                self._log(item, field, {"from": before[field], "to": new}, actor)
+        if append and append.strip():
+            self._log(item, "append", {"text": append.strip()}, actor)
         self.session.commit()
         return item
 
-    def _move(self, item, new: WorkItemStatus) -> None:
+    def _item(self, identifier: str):
+        item = self.items.get(self.project.id, identifier)
+        if not item:
+            raise NotFoundError(f"Work Item not found: {identifier}")
+        return item
+
+    def _shown(self, item) -> dict:
+        """The fields task set changes, as the activity log names them: slugs, identifiers and names, never ids.
+        An empty text is the same as none."""
+        modules = {m.id: m.slug for m in self.modules.list()}
+        cycles = {c.id: c.slug for c in self.cycles.list()}
+        parent = self.items.get_by_id(item.parent_id) if item.parent_id else None
+        return {
+            "title": item.title, "description": item.description or None, "priority": item.priority.value,
+            "module": modules.get(item.module_id), "cycle": cycles.get(item.cycle_id), "estimate": item.estimate,
+            "branch": item.branch_name or None, "from_branch": item.from_branch or None,
+            "to_branch": item.to_branch or None, "due": item.due_date,
+            "started_at": item.started_at and item.started_at.isoformat(),
+            "completed_at": item.completed_at and item.completed_at.isoformat(),
+            "plan": item.plan_path, "memory": item.memory_path, "parent": parent and parent.identifier,
+            "assignee": self.member_names().get(item.assignee_id),
+        }
+
+    def _member(self, name: str | None) -> str | None:
+        """The id of the project member with this name, added on first use. No name, no member."""
+        name = (name or "").strip()
+        if not name:
+            return None
+        row = self.session.scalar(
+            select(MemberModel).where(MemberModel.project_id == str(self.project.id), MemberModel.name == name).limit(1)
+        )
+        if row is None:
+            # ponytail: members has no unique (project_id, name), so two first uses at the same instant make two
+            # rows of one name; a unique index (a schema change) closes that
+            row = MemberModel(id=str(uuid4()), project_id=str(self.project.id), name=name)
+            self.session.add(row)
+            self.session.flush()  # a flush inserts by class name, not by foreign key: the member goes first
+        return row.id
+
+    def member_names(self) -> dict[UUID, str]:
+        rows = self.session.execute(
+            select(MemberModel.id, MemberModel.name).where(MemberModel.project_id == str(self.project.id))
+        ).all()
+        return {UUID(id_): name for id_, name in rows}
+
+    def _log(self, item, event: str, payload: dict, actor: str | None = None, at=None) -> None:
+        """Append one event to the item's activity log, in the same commit as the write it records.
+        actor is a member name, added on first use; without it the event has no actor."""
+        self.session.add(ActivityModel(
+            project_id=str(self.project.id), work_item_id=str(item.id), actor_id=self._member(actor),
+            event_type=event, payload=json.dumps(payload), created_at=at or utcnow(),
+        ))
+
+    def activity(self, item) -> list[dict]:
+        """Every event logged on one item, oldest first; one write's events keep the order they were made in."""
+        rows = self.session.execute(
+            select(ActivityModel, MemberModel.name)
+            .outerjoin(MemberModel, MemberModel.id == ActivityModel.actor_id)
+            .where(ActivityModel.work_item_id == str(item.id))
+            .order_by(ActivityModel.created_at, literal_column("activity.rowid"))
+        ).all()
+        return [
+            # SQLite hands DateTime(timezone=True) back naive; it was written as UTC
+            {"at": row.created_at.replace(tzinfo=timezone.utc), "actor": name, "event": row.event_type,
+             "payload": json.loads(row.payload)}
+            for row, name in rows
+        ]
+
+    def comment(self, identifier: str, body: str, actor=None) -> None:
+        body = body.strip()
+        if not body:
+            raise ValidationError("A comment cannot be empty.")
+        item = self._item(identifier)
+        now = utcnow()
+        self.session.add(CommentModel(work_item_id=str(item.id), author_id=self._member(actor), body=body, created_at=now))
+        self._log(item, "comment", {"body": body}, actor, now)
+        self.session.commit()
+
+    def comments(self, item) -> list[dict]:
+        rows = self.session.execute(
+            select(CommentModel, MemberModel.name)
+            .outerjoin(MemberModel, MemberModel.id == CommentModel.author_id)
+            .where(CommentModel.work_item_id == str(item.id))
+            .order_by(CommentModel.created_at, literal_column("comments.rowid"))
+        ).all()
+        return [
+            {"author": name, "body": row.body, "created_at": row.created_at.replace(tzinfo=timezone.utc)}
+            for row, name in rows
+        ]
+
+    def label_names(self) -> dict[UUID, list[str]]:
+        """The labels on each labelled item of the project, by item id, in name order."""
+        rows = self.session.execute(
+            select(WorkItemLabelModel.work_item_id, LabelModel.name)
+            .join(LabelModel, LabelModel.id == WorkItemLabelModel.label_id)
+            .where(LabelModel.project_id == str(self.project.id))
+            .order_by(LabelModel.name)
+        ).all()
+        names: dict[UUID, list[str]] = {}
+        for item_id, name in rows:
+            names.setdefault(UUID(item_id), []).append(name)
+        return names
+
+    def label_task(self, identifier: str, add=(), remove=(), actor=None) -> list[str]:
+        """Add and remove labels on one item; returns the labels it then carries. A label is made in the project on
+        first use. Adding a label the item carries, or removing one it lacks, changes and logs nothing."""
+        add, remove = [n.strip() for n in add], [n.strip() for n in remove]
+        if "" in add + remove:
+            raise ValidationError("A label name cannot be empty.")
+        item = self._item(identifier)
+        for attempt in range(2):  # another process made the same label between our read and our write: reread once
+            try:
+                carried = self.label_names().get(item.id, [])
+                for name in add:
+                    if name not in carried:
+                        self.session.add(WorkItemLabelModel(work_item_id=str(item.id), label_id=self._label_id(name)))
+                        self._log(item, "label_added", {"label": name}, actor)
+                        carried.append(name)
+                for name in remove:
+                    if name in carried:
+                        # another process may have removed the same link since label_names(): then nothing to log
+                        if link := self.session.get(WorkItemLabelModel, (str(item.id), self._label_id(name))):
+                            self.session.delete(link)
+                            self._log(item, "label_removed", {"label": name}, actor)
+                        carried.remove(name)
+                self.session.commit()
+                return sorted(carried)
+            except IntegrityError:
+                self.session.rollback()
+                if attempt:
+                    raise
+
+    def _label_id(self, name: str) -> str:
+        row = self.session.scalar(
+            select(LabelModel).where(LabelModel.project_id == str(self.project.id), LabelModel.name == name)
+        )
+        if row is None:
+            row = LabelModel(id=str(uuid4()), project_id=str(self.project.id), name=name)
+            self.session.add(row)
+            self.session.flush()  # the label before the link that points at it
+        return row.id
+
+    def relate(self, source: str, target: str, type_: str, actor=None) -> bool:
+        """Record that one item is related to, or duplicates, another. False when that was already recorded."""
+        try:
+            kind = RelationType(type_)
+        except ValueError:
+            raise ValidationError(f"Unknown relation type {type_!r}. Use related_to or duplicates.") from None
+        if kind not in (RelationType.RELATED_TO, RelationType.DUPLICATES):
+            raise ValidationError(f"{kind.value} is a dependency: record it with nod depends.")
+        source_item, target_item = self._item(source), self._item(target)
+        if source_item.id == target_item.id:
+            raise ValidationError(f"{source_item.identifier} cannot relate to itself.")
+        added = self._relate(source_item, target_item, kind, actor)
+        self.session.commit()
+        return added
+
+    def _relate(self, source, target, kind: RelationType, actor) -> bool:
+        """Add one relation and log it on the source item. One already recorded is left alone; related_to counts
+        whichever way round it was recorded."""
+        r = WorkItemRelationModel
+        ends = [(source.id, target.id)] + ([(target.id, source.id)] if kind is RelationType.RELATED_TO else [])
+        if self.session.scalar(select(r.id).where(r.relation_type == kind.value, or_(*(
+            and_(r.source_work_item_id == str(a), r.target_work_item_id == str(b)) for a, b in ends
+        ))).limit(1)):
+            return False
+        self.session.add(r(source_work_item_id=str(source.id), target_work_item_id=str(target.id), relation_type=kind.value))
+        self._log(source, "relation_added", {"type": kind.value, "item": target.identifier}, actor)
+        return True
+
+    def relations(self, item) -> list[dict]:
+        """Every relation the item is in, oldest first: outgoing where it is the source, incoming where the target."""
+        r, me = WorkItemRelationModel, str(item.id)
+        rows = self.session.scalars(
+            select(r).where(or_(r.source_work_item_id == me, r.target_work_item_id == me))
+            .order_by(r.created_at, literal_column("work_item_relations.rowid"))
+        ).all()
+        ident = {str(x.id): x.identifier for x in self.items.list(self.project.id)}
+        return [
+            {"type": row.relation_type, "item": ident.get(row.target_work_item_id), "direction": "outgoing"}
+            if row.source_work_item_id == me else
+            {"type": row.relation_type, "item": ident.get(row.source_work_item_id), "direction": "incoming"}
+            for row in rows
+        ]
+
+    def _move(self, item, new: WorkItemStatus, actor=None) -> None:
         """Apply one allowed status change and the timestamps that follow from it. The same status is a no op."""
         if new is item.status:
             return
@@ -267,20 +478,13 @@ class Services:
                 f"From {item.status.value} it can go to: {_names(TRANSITIONS[item.status])}."
             )
         now = utcnow()
-        self._record(item, item.status, new, now)
+        self._log(item, "status", {"from": item.status.value, "to": new.value}, actor, now)
         item.status = new
         if new is WorkItemStatus.IN_PROGRESS:
             item.started_at = item.started_at or now  # hold, resume and reopen keep the first start
         elif new in (WorkItemStatus.TODO, WorkItemStatus.BACKLOG):
             item.started_at = None  # handed back: it is not started any more
         item.completed_at = now if new is WorkItemStatus.DONE else None
-
-    def _record(self, item, old, new, at) -> None:
-        """Append one status change to the activity log. Written in the same commit as the change itself."""
-        self.session.add(ActivityModel(
-            project_id=str(self.project.id), work_item_id=str(item.id), event_type="status",
-            payload=json.dumps({"from": old.value if old else None, "to": new.value}), created_at=at,
-        ))
 
     def history(self, item=None, limit: int | None = None) -> list[StatusChange]:
         """Recorded status changes, oldest first: of one item, or of the whole project.
@@ -313,7 +517,8 @@ class Services:
             if (seconds := stage_seconds(changes).get(WorkItemStatus.IN_PROGRESS.value))
         }
 
-    def add_dependency(self, source: str, target: str):
+    def add_dependency(self, source: str, target: str, actor=None) -> bool:
+        """False when that dependency was already recorded."""
         source_item = self.items.get(self.project.id, source)
         target_item = self.items.get(self.project.id, target)
         if not source_item or not target_item:
@@ -324,12 +529,9 @@ class Services:
         if not nx.is_directed_acyclic_graph(graph):
             raise DependencyCycleError("Dependency would create a cycle.")
 
-        self.session.add(WorkItemRelationModel(
-            source_work_item_id=str(source_item.id),
-            target_work_item_id=str(target_item.id),
-            relation_type=RelationType.DEPENDS_ON.value,
-        ))
+        added = self._relate(source_item, target_item, RelationType.DEPENDS_ON, actor)
         self.session.commit()
+        return added
 
     def _dependency_graph(self):
         graph = nx.DiGraph()
@@ -402,7 +604,10 @@ class Services:
                 module=modules.get(item.module_id),
                 parent=idents.get(item.parent_id),
             )
-        rows = self.session.scalars(select(WorkItemRelationModel)).all()
+        # dependencies only: a DiGraph keeps one edge per pair, so a related_to row would overwrite a depends_on edge
+        rows = self.session.scalars(select(WorkItemRelationModel).where(
+            WorkItemRelationModel.relation_type.in_((RelationType.DEPENDS_ON.value, RelationType.BLOCKS.value))
+        )).all()
         for row in rows:
             source = self.session.get(WorkItemModel, row.source_work_item_id)
             target = self.session.get(WorkItemModel, row.target_work_item_id)

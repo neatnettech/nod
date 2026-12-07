@@ -27,6 +27,8 @@ console = Console(markup=False)  # stored titles and names are data, never Rich 
 
 _UNITS = {"h": 1, "m": 1 / 60, "d": 8}
 
+AS_HELP = "Who makes this change: a member name, added to the project on first use. Logged with the change."
+
 
 def require_project():
     db = db_path()
@@ -86,12 +88,30 @@ def init(identifier: str = typer.Option("NOD", "--identifier"), name: str = type
 
 
 @app.command("depends")
-def depends(source: str, target: str):
+def depends(source: str, target: str, actor: str = typer.Option(None, "--as", help=AS_HELP)):
     """Record that a work item depends on another."""
     session, project = require_project()
     try:
-        Services(session, project).add_dependency(source, target)
-        console.print(f"{source} depends on {target}", style="green")
+        added = Services(session, project).add_dependency(source, target, actor=actor)
+        console.print(f"{source} depends on {target}" + ("" if added else " (already recorded)"), style="green")
+    except NodError as exc:
+        raise typer.BadParameter(str(exc))
+    finally:
+        session.close()
+
+
+@app.command("relate")
+def relate(
+    source: str,
+    target: str,
+    type_: str = typer.Option("related_to", "--type", help="related_to or duplicates; dependencies go through nod depends."),
+    actor: str = typer.Option(None, "--as", help=AS_HELP),
+):
+    """Record that a work item is related to, or duplicates, another."""
+    session, project = require_project()
+    try:
+        added = Services(session, project).relate(source, target, type_, actor=actor)
+        console.print(f"{source.upper()} {type_} {target.upper()}" + ("" if added else " (already recorded)"), style="green")
     except NodError as exc:
         raise typer.BadParameter(str(exc))
     finally:
@@ -585,6 +605,7 @@ def task_add(
     plan: str = typer.Option(None, "--plan", help="Path to an agent's plan file for this item."),
     memory: str = typer.Option(None, "--memory", help="Path to an agent's memory file for this item."),
     parent: str = typer.Option(None, "--parent", help="Epic this item belongs to, e.g. OSS-110."),
+    actor: str = typer.Option(None, "--as", help=AS_HELP),
     as_json: bool = typer.Option(False, "--json"),
 ):
     session, project = require_project()
@@ -597,7 +618,7 @@ def task_add(
             estimate=_parse_hours(estimate),
             status=status,
             branch=branch, from_branch=from_branch, to_branch=to_branch, due=due,
-            plan=plan, memory=memory, parent=services.parent(parent),
+            plan=plan, memory=memory, parent=services.parent(parent), actor=actor,
         )
         output(result, as_json)
     except NodError as exc:
@@ -627,6 +648,8 @@ def task_set(
     memory: str = typer.Option(None, "--memory", help="Path to an agent's memory file; an empty value clears it."),
     parent: str = typer.Option(None, "--parent", help="Epic this item belongs to, e.g. OSS-110."),
     no_parent: bool = typer.Option(False, "--no-parent", help="Detach the item from its epic."),
+    assignee: str = typer.Option(None, "--assignee", help="Member the item is assigned to, added on first use; an empty value clears it."),
+    actor: str = typer.Option(None, "--as", help=AS_HELP),
     as_json: bool = typer.Option(False, "--json"),
 ):
     session, project = require_project()
@@ -641,13 +664,55 @@ def task_set(
             branch=branch, estimate=_parse_hours(estimate),
             from_branch=from_branch, to_branch=to_branch, due=due,
             started=started_at, completed=completed_at, plan=plan, memory=memory,
-            parent=services.parent(parent), clear_parent=no_parent,
+            parent=services.parent(parent), clear_parent=no_parent, assignee=assignee, actor=actor,
         )
         output(result, as_json)
     except NodError as exc:
         raise typer.BadParameter(str(exc))
     finally:
         session.close()
+
+
+@task_app.command("comment")
+def task_comment(
+    identifier: str = typer.Argument(...),
+    body: str = typer.Argument(..., help="The comment."),
+    actor: str = typer.Option(None, "--as", help=AS_HELP),
+):
+    """Comment on a work item."""
+    session, project = require_project()
+    try:
+        Services(session, project).comment(identifier, body, actor=actor)
+        console.print(f"Commented on {identifier.upper()}", style="green")
+    except NodError as exc:
+        raise typer.BadParameter(str(exc))
+    finally:
+        session.close()
+
+
+@task_app.command("label")
+def task_label(
+    identifier: str = typer.Argument(...),
+    add: list[str] = typer.Option(None, "--add", help="Label to put on the item, made in the project on first use. Repeatable."),
+    remove: list[str] = typer.Option(None, "--remove", help="Label to take off the item. Repeatable."),
+    actor: str = typer.Option(None, "--as", help=AS_HELP),
+):
+    """Add and remove labels on a work item, then print the labels it carries."""
+    session, project = require_project()
+    try:
+        labels = Services(session, project).label_task(identifier, add or (), remove or (), actor=actor)
+        console.print(f"{identifier.upper()}: " + (", ".join(labels) or "no labels"))
+    except NodError as exc:
+        raise typer.BadParameter(str(exc))
+    finally:
+        session.close()
+
+
+def _detail(payload: dict) -> str:
+    """One activity payload as a table cell: from → to for a change, else its values."""
+    if "to" in payload:
+        return " → ".join("" if v is None else str(v) for v in (payload.get("from"), payload["to"]))
+    return ", ".join(str(v) for v in payload.values())
 
 
 @task_app.command("show")
@@ -661,6 +726,9 @@ def task_show(identifier: str = typer.Argument(...), as_json: bool = typer.Optio
         parent_obj = services.items.get_by_id(result.parent_id) if result.parent_id else None
         kids = services.children(result)
         history = services.history(result)
+        assignee = services.member_names().get(result.assignee_id)
+        labels = services.label_names().get(result.id, [])
+        comments, relations, activity = services.comments(result), services.relations(result), services.activity(result)
         if as_json:
             data = {k: v if isinstance(v, (str, int, float, bool, type(None))) else str(v) for k, v in vars(result).items()}
             data["parent"] = parent_obj.identifier if parent_obj else None
@@ -668,11 +736,24 @@ def task_show(identifier: str = typer.Argument(...), as_json: bool = typer.Optio
                 {"identifier": k.identifier, "title": k.title, "status": k.status.value} for k in kids
             ]
             data["history"] = [{"from": c.from_status, "to": c.to_status, "at": str(c.at)} for c in history]
-            typer.echo(json.dumps(data, indent=2))
+            data |= {"assignee": assignee, "labels": labels, "comments": comments, "relations": relations, "activity": activity}
+            typer.echo(json.dumps(data, indent=2, default=str))  # default: the timestamps print like history's
             return
         console.print(result)
         if parent_obj:
             console.print(f"Parent: {parent_obj.identifier}  {parent_obj.title}")
+        if assignee:
+            console.print(f"Assignee: {assignee}")
+        if labels:
+            console.print("Labels: " + ", ".join(labels))
+        for r in relations:
+            ends = (result.identifier, r["item"]) if r["direction"] == "outgoing" else (r["item"], result.identifier)
+            console.print(f"Relation: {ends[0]} {r['type']} {ends[1]}")
+        if comments:
+            table = Table("At (UTC)", "Author", "Comment", title="Comments")
+            for c in comments:
+                table.add_row(c["created_at"].strftime("%Y-%m-%d %H:%M:%S"), c["author"] or "", c["body"])
+            console.print(table)
         if kids:
             table = Table("Child", "Title", "Status", title=f"Children of {result.identifier}")
             for k in kids:
@@ -682,6 +763,11 @@ def task_show(identifier: str = typer.Argument(...), as_json: bool = typer.Optio
             table = Table("At (UTC)", "From", "To", title="Status history")
             for c in history:
                 table.add_row(c.at.strftime("%Y-%m-%d %H:%M:%S"), c.from_status or "", c.to_status)
+            console.print(table)
+        if activity:
+            table = Table("At (UTC)", "Actor", "Event", "Detail", title="Activity")
+            for e in activity:
+                table.add_row(e["at"].strftime("%Y-%m-%d %H:%M:%S"), e["actor"] or "", e["event"], _detail(e["payload"]))
             console.print(table)
     finally:
         session.close()
@@ -696,6 +782,7 @@ def task_list(
     type_: str = typer.Option(None, "--type"),
     orphaned: bool = typer.Option(False, "--orphaned", help="Only items missing a module or a cycle."),
     parent: str = typer.Option(None, "--parent", help="Only children of this epic, e.g. OSS-110."),
+    label: list[str] = typer.Option(None, "--label", help="Only items carrying this label. Repeatable: an item must carry every one."),
     as_json: bool = typer.Option(False, "--json"),
 ):
     session, project = require_project()
@@ -715,17 +802,23 @@ def task_list(
             type_=WorkItemType(type_) if type_ else None,
             orphaned=orphaned,
             parent=parent_obj,
+            labels=label or (),
         )
+        names = services.member_names()
         if as_json:
-            typer.echo(json.dumps([vars(x) for x in rows], default=str, indent=2))
+            labels = services.label_names()
+            data = [{**vars(x), "assignee": names.get(x.assignee_id), "labels": labels.get(x.id, [])} for x in rows]
+            typer.echo(json.dumps(data, default=str, indent=2))
             return
-        table = Table("ID", "Title", "Module", "Estimate", "Status", "Priority", "Due", "Branch")
+        assigned = any(x.assignee_id for x in rows)  # the column only when it says something: it narrows the others
+        table = Table("ID", "Title", "Module", *(["Assignee"] if assigned else []), "Estimate", "Status", "Priority", "Due", "Branch")
         modules = {m.id: m.slug for m in services.modules.list()}
         for x in rows:
             table.add_row(
                 x.identifier,
                 x.title + ("\nORPHANED: " + ", ".join(f"no {m}" for m in missing_placement(x)) if missing_placement(x) else ""),
                 modules.get(x.module_id) or "",
+                *([names.get(x.assignee_id) or ""] if assigned else []),
                 f"{x.estimate:g}h" if x.estimate else "",
                 x.status.value, x.priority.value,
                 (x.due_date or "") + ("\nOVERDUE" if is_overdue(x) else ""),
