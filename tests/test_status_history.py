@@ -58,7 +58,7 @@ def test_pages_show_history_and_worked_time(tmp_path):
         run("task", "set", "NOD-1", "--status", status, cwd=root)
     # stretch the recorded moves: 1h of work, 2h on hold, 1h of work
     con = sqlite3.connect(root / ".nod" / "nod.db")
-    rows = [r[0] for r in con.execute("SELECT id FROM activity ORDER BY created_at")]
+    rows = [r[0] for r in con.execute("SELECT id FROM activity WHERE event_type = 'status' ORDER BY created_at")]
     for row, hour in zip(rows, (8, 9, 10, 12, 13)):
         con.execute("UPDATE activity SET created_at = ? WHERE id = ?", (f"2026-10-10 {hour:02d}:00:00.000000", row))
     con.commit()

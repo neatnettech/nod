@@ -13,7 +13,7 @@ from nod.domain.enums import (
     WorkItemType,
 )
 from nod.domain.models import Cycle, Module, Project, WorkItem
-from .models import CycleModel, ModuleModel, ProjectModel, WorkItemModel
+from .models import CycleModel, LabelModel, ModuleModel, ProjectModel, WorkItemLabelModel, WorkItemModel
 
 
 def _uuid(value: str) -> UUID:
@@ -110,7 +110,7 @@ class WorkItemRepository:
 
     def list(
         self, project_id: UUID, status=None, module=None, cycle=None, priority=None, type_=None,
-        orphaned: bool = False, parent=None,
+        orphaned: bool = False, parent=None, labels=(),
     ) -> list[WorkItem]:
         stmt = select(WorkItemModel).where(WorkItemModel.project_id == str(project_id)).order_by(WorkItemModel.sequence_id)
         if status:
@@ -127,6 +127,12 @@ class WorkItemRepository:
             stmt = stmt.where(WorkItemModel.parent_id == str(parent.id))
         if orphaned:  # not yet placed: no module, or not in any cycle
             stmt = stmt.where(or_(WorkItemModel.module_id.is_(None), WorkItemModel.cycle_id.is_(None)))
+        for name in labels:  # every label given, not any of them
+            stmt = stmt.where(WorkItemModel.id.in_(
+                select(WorkItemLabelModel.work_item_id)
+                .join(LabelModel, LabelModel.id == WorkItemLabelModel.label_id)
+                .where(LabelModel.project_id == str(project_id), LabelModel.name == name)
+            ))
         rows = self.session.scalars(stmt).all()
         return [self._to_domain(r) for r in rows]
 

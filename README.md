@@ -77,6 +77,47 @@ nod init
 * **Agent context** points an item at the plan and memory files an LLM wrote for it:
   `nod task set NOD-3 --plan ~/.claude/plans/x.md --memory .claude/memory/nod.md`
   (an empty value clears it), so a fresh session can pick the work back up
+* **Actors** say who made a change, so a team of agents leaves a trail: `--as <name>` on
+  `task add`, `task set`, `task comment`, `task label`, `relate` and `depends`. The name is
+  a member of the project, added on first use and matched exactly after that. Without
+  `--as` the change has no actor
+* **Assignee**: `nod task set NOD-3 --assignee alice` (an empty value clears it).
+  `task list` and `task show` name the assignee; the list gets its column once someone is
+  assigned
+* **Comments**: `nod task comment NOD-3 --as alice "Ready for review"`. `task show` lists
+  them oldest first with their author
+* **Labels**: `nod task label NOD-3 --add api --add urgent --remove draft` (both
+  repeatable) prints the labels the item then carries. A label is made in the project on
+  first use; adding a label the item carries, or removing one it lacks, changes nothing.
+  `nod task list --label api --label urgent` lists the items carrying every label given and
+  combines with the other filters
+* **Relations** beside dependencies: `nod relate NOD-3 NOD-5` says they are related
+  (`--type related_to`, the default) and `--type duplicates` says NOD-3 duplicates NOD-5.
+  A `related_to` relation is one relation whichever way round it is recorded, and recording
+  a relation again changes nothing. Dependencies stay on `nod depends`; `nod graph` draws
+  dependencies only
+* **Activity** logs every write on an item with its actor, in the same commit as the write.
+  `nod task show` prints it and `--json` returns it as `activity`, oldest first. The events
+  and their payloads:
+  * `created` `{"title", "type"}`
+  * `status` `{"from", "to"}`, one per move: the status history (`history` keeps the moves alone)
+  * one event per field `task set` changed, named after the field: `title`, `description`,
+    `priority`, `module`, `cycle`, `estimate`, `branch`, `from_branch`, `to_branch`, `due`,
+    `started_at`, `completed_at`, `plan`, `memory`, `parent` and `assignee`, each
+    `{"from", "to"}` with module and cycle by slug, parent by identifier and assignee by
+    name. A field set to the value it had logs nothing, and `started_at` and `completed_at`
+    are logged only when given by hand: the stamps a move sets belong to its `status` event
+  * `append` `{"text"}` for text added with `--append`
+  * `comment` `{"body"}`
+  * `label_added` and `label_removed` `{"label"}`
+  * `relation_added` `{"type", "item"}`, on the item the relation starts from, for `relate`
+    and `depends` alike
+
+`nod task show --json` returns the item's fields with `parent`, `children`, `history`,
+`assignee`, `labels` (names), `comments` (`[{author, body, created_at}]`, oldest first),
+`relations` (`[{type, item, direction}]`, `outgoing` where the item is the source and
+`incoming` where it is the target) and `activity` (`[{at, actor, event, payload}]`, oldest
+first). `nod task list --json` adds `assignee` and `labels` to every item.
 
 ## Views
 
@@ -186,7 +227,8 @@ Every view accepts `--json` for scripting and agents.
 project info, the board, the timeline, and the dependency graph. Work item
 create/update take a `parent` epic (an empty value detaches), list filters by it,
 and get returns the item's `children`. Point your
-MCP client at `nod-mcp` from inside the repository.
+MCP client at `nod-mcp` from inside the repository. Writes made through MCP or the
+`nod serve` pages are logged without an actor; `--as` on the CLI names one.
 
 ## Development
 
