@@ -26,8 +26,10 @@ worktree): start the server inside the repository.
 
 Tools: project_get first, to check the repository; work_item_list and board to find work; work_item_get for one
 item whole before working on it; work_item_create to file work before starting it; work_item_update to move,
-edit, append to and assign it; timeline for the cycles; dependency_graph for what blocks what. The nod CLI does
-the rest: modules and cycles, depends and relate, comments and labels, runs and spec sync."""
+edit, append to and assign it; timeline for the cycles; dependency_graph for what blocks what. module_list,
+module_create and module_update keep the modules, cycle_list, cycle_create and cycle_update the cycles;
+dependency_add records that an item needs another, relation_add that two are related or duplicates. The nod CLI
+does the rest: comments and labels, runs and spec sync."""
 
 mcp = FastMCP("nod", instructions=INSTRUCTIONS)
 
@@ -350,6 +352,176 @@ def dependency_graph(module: str | None = None, cycle: str | None = None, orphan
             "nodes": [{"id": n, **attrs} for n, attrs in g.nodes(data=True)],
             "edges": [{"source": s, "target": t, **attrs} for s, t, attrs in g.edges(data=True)],
         }
+    finally:
+        session.close()
+
+
+@tool()
+def module_list() -> list[dict]:
+    """Every module in name order, with its id, slug, name, description and status (planned, in_progress,
+    completed or cancelled).
+
+    Use it to find the slug that places an item in a module, or to see which areas exist before making one. It
+    takes no arguments."""
+    session, svc = service()
+    try:
+        return [vars(m) for m in svc.modules.list()]
+    finally:
+        session.close()
+
+
+@tool(write=True)
+def module_create(name: str, description: str | None = None, actor: str | None = None) -> dict:
+    """Create a module, an area of the product, and return it with the slug made from its name, which the other
+    tools take. It starts planned.
+
+    Use it when work belongs to an area nod does not have yet; module_list shows the ones it has.
+
+    Arguments:
+    * name: the module's name. Required; an empty one is refused.
+    * description: what the area covers.
+    * actor: who makes the change, a member name. NOD_ACTOR by default. It is logged in the operations journal,
+      as a module keeps no activity of its own."""
+    session, svc = service()
+    try:
+        return vars(svc.create_module(name, description=description))
+    finally:
+        session.close()
+
+
+@tool(write=True)
+def module_update(
+    slug: str,
+    title: str | None = None,
+    description: str | None = None,
+    description_append: str | None = None,
+    status: str | None = None,
+    actor: str | None = None,
+) -> dict:
+    """Change a module and return it. Only the arguments given change; the slug stays.
+
+    Use it to rename a module, describe it, or move it on as the work in the area goes.
+
+    Arguments:
+    * slug: the module, as module_list names it. Required; an unknown one is refused.
+    * title, description: replace its name and its description. description_append adds a paragraph to the
+      description instead.
+    * status: planned, in_progress, completed or cancelled.
+    * actor: who makes the change, a member name. NOD_ACTOR by default. It is logged in the operations journal."""
+    session, svc = service()
+    try:
+        return vars(svc.update_module(slug, title=title, description=description, append=description_append, status=status))
+    finally:
+        session.close()
+
+
+@tool()
+def cycle_list() -> list[dict]:
+    """Every cycle in name order, with its id, slug, name, description, status (upcoming, active, completed or
+    cancelled) and its start and end dates.
+
+    Use it to find the slug that places an item in a cycle; timeline gives the cycles with their item counts. It
+    takes no arguments."""
+    session, svc = service()
+    try:
+        return [vars(c) for c in svc.cycles.list()]
+    finally:
+        session.close()
+
+
+@tool(write=True)
+def cycle_create(
+    name: str,
+    description: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    actor: str | None = None,
+) -> dict:
+    """Create a cycle, a release or a sprint, and return it with the slug made from its name, which the other
+    tools take. It starts upcoming.
+
+    Use it to plan the next release or sprint; cycle_update makes it active when it starts.
+
+    Arguments:
+    * name: the cycle's name. Required; an empty one is refused.
+    * description: what the cycle is for.
+    * start, end: its dates, YYYY-MM-DD; a start after the end is refused.
+    * actor: who makes the change, a member name. NOD_ACTOR by default. It is logged in the operations journal,
+      as a cycle keeps no activity of its own."""
+    session, svc = service()
+    try:
+        return vars(svc.create_cycle(name, start=start, end=end, description=description))
+    finally:
+        session.close()
+
+
+@tool(write=True)
+def cycle_update(
+    slug: str,
+    title: str | None = None,
+    description: str | None = None,
+    description_append: str | None = None,
+    status: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    actor: str | None = None,
+) -> dict:
+    """Change a cycle and return it. Only the arguments given change; the slug stays.
+
+    Use it to start a cycle (status active), close it (completed), move its dates or describe it.
+
+    Arguments:
+    * slug: the cycle, as cycle_list names it. Required; an unknown one is refused.
+    * title, description: replace its name and its description. description_append adds a paragraph to the
+      description instead.
+    * status: upcoming, active, completed or cancelled.
+    * start, end: its dates, YYYY-MM-DD; a start after the end is refused.
+    * actor: who makes the change, a member name. NOD_ACTOR by default. It is logged in the operations journal."""
+    session, svc = service()
+    try:
+        return vars(svc.update_cycle(
+            slug, title=title, description=description, append=description_append, status=status, start=start, end=end,
+        ))
+    finally:
+        session.close()
+
+
+@tool(write=True)
+def dependency_add(source: str, target: str, actor: str | None = None) -> dict:
+    """Record that a work item depends on another: source needs target done first. Returns the two items and
+    added, false when that dependency was already recorded.
+
+    Use it when one item cannot start or finish before another; dependency_graph shows them all. A dependency
+    that would close a loop is refused.
+
+    Arguments:
+    * source: the item that waits, such as NOD-12.
+    * target: the item it waits for, such as NOD-9.
+    * actor: who makes the change, a member name. NOD_ACTOR by default. It is logged in the source's activity."""
+    session, svc = service()
+    try:
+        added = svc.add_dependency(source, target, actor=actor)
+        return {"source": source.upper(), "target": target.upper(), "type": "depends_on", "added": added}
+    finally:
+        session.close()
+
+
+@tool(write=True)
+def relation_add(source: str, target: str, type: str = "related_to", actor: str | None = None) -> dict:
+    """Record that a work item is related to another, or duplicates it. Returns the two items, the type and
+    added, false when that relation was already recorded (related_to counts whichever way round).
+
+    Use it to link work that is not a dependency: a related item, or the one an item duplicates before you cancel
+    it. Dependencies go through dependency_add.
+
+    Arguments:
+    * source, target: the two items, such as NOD-12 and NOD-9. An item cannot relate to itself.
+    * type: related_to (default), or duplicates: source duplicates target.
+    * actor: who makes the change, a member name. NOD_ACTOR by default. It is logged in the source's activity."""
+    session, svc = service()
+    try:
+        added = svc.relate(source, target, type, actor=actor)
+        return {"source": source.upper(), "target": target.upper(), "type": type, "added": added}
     finally:
         session.close()
 
