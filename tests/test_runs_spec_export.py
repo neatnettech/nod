@@ -1,6 +1,7 @@
 """Agent runs per item, spec refs, one member per name (migration 7), and export and import of a whole database."""
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -15,11 +16,12 @@ from test_actors_activity import events, names, nod, project, show
 from test_llm_pointers import repo, run
 
 REHEARSAL = os.environ.get("NOD_REHEARSAL_DB")
+ANSI = re.compile(r"\x1b\[[0-9;]*m")  # rich colours its error box where it sees CI (GITHUB_ACTIONS)
 
 
 def error(result) -> str:
-    """The message of a refused command, out of its box and unwrapped."""
-    return " ".join(result.stderr.replace("│", " ").split())
+    """The message of a refused command, out of its box and colours, unwrapped."""
+    return " ".join(ANSI.sub("", result.stderr).replace("│", " ").split())
 
 
 def git_init(path: Path) -> Path:
