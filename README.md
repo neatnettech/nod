@@ -425,13 +425,14 @@ your own command with the permissions you want:
 nod serve --chat "claude --permission-mode acceptEdits"
 ```
 
-`--agent "<command>"` adds a one shot agent to the Team tab: it moves the item to
-`in_progress` and starts the command with the item (title, description, plan, and how to
-report back on the item without touching its status) as its last argument. Its output is
+`--agent "<command>"` adds a one shot agent to the Team tab: it starts the command with
+the item (title, description, plan, and how to report back on the item without touching
+its status) as its last argument, and never moves the item's status itself. Its output is
 kept in `.nod/agents/` (ignored by git) and shown live in that tab, and while it runs the
-item's card, line and status wear a moving dashed border: in progress is a status, this
-says an agent is at it right now. The agent keeps running if the server stops. Hand to
-team replaced it as the way to give the team an item, so it is off unless given.
+item's card, line and status wear a moving dashed border: the status says where the work
+stands, this says an agent is at it right now. The agent keeps running if the server
+stops. Hand to team replaced it as the way to give the team an item, so it is off unless
+given.
 
 Nothing can ask you for a tool permission in the page, so what the agent may do is
 exactly what the flags in the command, and your own Claude Code settings, allow.

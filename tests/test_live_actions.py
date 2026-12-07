@@ -151,7 +151,7 @@ def test_delegating_starts_the_agent_command_on_the_item(live):
     assert 'data-action="delegate"' in get(server, "/item/NOD-1")[1]
     status, out = post(server, {"action": "delegate", "identifier": "NOD-1", "note": "Keep it small."}, secret)
     assert (status, out) == (200, {"goto": "/item/NOD-1"})
-    assert shown(root, "NOD-1")["status"] == "in_progress", "handing over starts the item"
+    assert shown(root, "NOD-1")["status"] == "todo", "an agent never moves the item: only the lead does"
 
     for _ in range(50):  # the agent is its own process
         log = get(server, "/agent/NOD-1")[1]
@@ -163,9 +163,7 @@ def test_delegating_starts_the_agent_command_on_the_item(live):
     assert "Agent log" in get(server, "/item/NOD-1")[1]
     assert (root / ".nod" / "agents" / ".gitignore").read_text() == "*\n"
 
-    run("task", "set", "NOD-1", "--status", "done", cwd=root)
-    status, refused = post(server, {"action": "delegate", "identifier": "NOD-1"}, secret)
-    assert status == 400 and "reopen it" in refused["error"]
+    assert [e["event"] for e in shown(root, "NOD-1")["activity"]] == ["created", "status", "description"]
     missing = start(agent="no-such-agent-binary -p")
     assert "not found" in post(missing, {"action": "delegate", "identifier": "NOD-1"}, token(missing))[1]["error"]
 
@@ -175,8 +173,7 @@ def test_an_agent_at_work_marks_its_item_everywhere(live):
     run("cycle", "set", "sprint-1", "--status", "active", cwd=root)
     server = start(agent=shlex.join([sys.executable, "-c", "import time; time.sleep(5)"]))
     assert post(server, {"action": "delegate", "identifier": "NOD-1"}, token(server))[0] == 200
-    # in progress is the status; working says an agent is at it right now: on the card, the line and the badge
-    home = get(server)[1]
-    assert 'class="note in_progress at-work"' in home and 'class="line at-work"' in home
-    assert 'class="note in_progress at-work"' in get(server, "/cycle/sprint-1")[1]
-    assert 'class="badge s-in_progress at-work"' in get(server, "/item/NOD-1")[1]
+    # the status stays what it was; working says an agent is at it right now: on the line, the card and the badge
+    assert 'class="line at-work"' in get(server)[1]
+    assert 'class="note todo at-work"' in get(server, "/cycle/sprint-1")[1]
+    assert 'class="badge s-todo at-work"' in get(server, "/item/NOD-1")[1]

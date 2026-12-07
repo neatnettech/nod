@@ -23,7 +23,7 @@ from nod.application import spec as spec_tree
 from nod.application.services import Services, today, utcnow
 from nod.cli.live_ui import ASSETS, STATIC, head_tags
 from nod.cli.report import render_cycle, render_dashboard, render_inbox, render_item
-from nod.domain.enums import CycleStatus, Priority, RunStatus, WorkItemStatus, WorkItemType
+from nod.domain.enums import CycleStatus, Priority, RunStatus, WorkItemType
 from nod.domain.errors import NodError, NotFoundError, ValidationError
 from nod.domain.models import Cycle
 from nod.infrastructure import journal
@@ -39,13 +39,6 @@ QUESTION = "Q (owner)"  # how a question to the owner starts
 BUSY = ("busy", "waiting")
 LIMIT = 600  # characters of a message kept in its line on the item, as the team's history hooks keep them
 TEAM_OFF = "Claude Code is off for this server: no claude on PATH, or nod serve --no-agent."
-# the moves that take an item to in progress before an agent picks it up
-TO_IN_PROGRESS = {
-    WorkItemStatus.BACKLOG: (WorkItemStatus.TODO, WorkItemStatus.IN_PROGRESS),
-    WorkItemStatus.TODO: (WorkItemStatus.IN_PROGRESS,),
-    WorkItemStatus.HOLD: (WorkItemStatus.IN_PROGRESS,),
-    WorkItemStatus.IN_PROGRESS: (),
-}
 
 
 # What `nod serve` runs when no command is given: Claude Code, allowed to drive nod and to read, nothing more.
@@ -490,17 +483,13 @@ def apply(
         services.comment(run["item"], f"Sent to {run['name'] or run['session']}: {_clip(text)}", actor=actor)
         services.add_run(run["item"], run["role"], run["session"], actor=actor)
         return {}
-    if action == "delegate":
+    if action == "delegate":  # the one shot agent of nod serve --agent; like every agent, it leaves the status alone
         item = services.items.get(services.project.id, ref)
         if not item:
             raise NotFoundError(f"Work Item not found: {ref}")
         agents.check()
         if agents.is_running(item.identifier):
             raise ValidationError(f"An agent is already working on {item.identifier}.")
-        if item.status not in TO_IN_PROGRESS:
-            raise ValidationError(f"{item.identifier} is {item.status.value}: reopen it before handing it to an agent.")
-        for status in TO_IN_PROGRESS[item.status]:
-            item = services.update_task(item.identifier, status=status.value, actor=actor)
         agents.start(item.identifier, agent_prompt(item, _text(data, "note") or ""))
         return {"goto": f"/item/{quote(item.identifier, safe='')}"}
     raise ValidationError(f"Unknown action: {action!r}")
