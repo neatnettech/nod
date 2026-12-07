@@ -473,7 +473,10 @@ project info, the board, the timeline, and the dependency graph. Work item
 create/update take a `parent` epic (an empty value detaches), list filters by it,
 and get returns the item whole, the same as `nod task show --json`: its `children`,
 `history`, `assignee`, `labels`, `comments`, `relations`, `activity`, `runs` and
-`spec_ref`. Point your MCP client at `nod-mcp` from inside the repository.
+`spec_ref`. Point your MCP client at `nod-mcp` from inside the repository. Each tool
+describes what it does, when to use it and its arguments, and the server gives its
+client instructions on nod's model (items, epics, modules, cycles, spec refs, runs and
+actors) and on which tool to use when.
 
 * Every write tool takes an `actor`, logged with the change as `--as` is, and
   `NOD_ACTOR` in the server's environment is its default: start the server with
