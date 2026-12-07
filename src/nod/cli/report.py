@@ -1,5 +1,5 @@
 """Self contained, printable HTML sprint report for one cycle: its figures, then cuttable task cards."""
-from datetime import date, timezone
+from datetime import date, timedelta, timezone
 from html import escape
 from urllib.parse import quote
 
@@ -56,6 +56,16 @@ h1 + .summary { margin-top: 24px; }
 .today { position: absolute; top: -18px; bottom: -4px; width: 2px; margin-left: -1px; background: var(--ink); box-shadow: 0 0 0 1.5px #fff; }
 .today::after { content: "today"; position: absolute; top: -3px; left: 6px; font-size: 10px; font-weight: 700; text-transform: uppercase; }
 .today.late::after { left: auto; right: 6px; }
+.pace { margin: -16px 0 22px; font-weight: 700; text-transform: uppercase; font-size: 11px; }
+.pace-behind { background: var(--ink); color: var(--accent); padding: 0 4px; }
+.pace-ahead { background: var(--accent); padding: 0 4px; }
+.burndown { grid-column: 1 / -1; }
+.burn { display: block; width: 100%; max-height: 240px; font: 10px ui-monospace, Menlo, monospace; fill: var(--muted); }
+.burn line, .burn polyline { fill: none; vector-effect: non-scaling-stroke; }
+.b-axis { stroke: var(--muted); }
+.b-ideal { stroke: var(--muted); stroke-dasharray: 4 4; }
+.b-today { stroke: var(--ink); stroke-dasharray: 2 3; }
+.b-actual { stroke: var(--ink); stroke-width: 2.5; }
 .mod { display: grid; grid-template-columns: 130px minmax(0, 1fr) auto; gap: 14px; align-items: center; margin: 10px 0; }
 .mod .split { height: 16px; }
 .mod .fig { min-width: 72px; text-align: right; }
@@ -180,7 +190,66 @@ def _calendar(cycle) -> tuple[str, float | None]:
         return f"starts in {1 - day} day{'s' if day < 0 else ''}", None
     if day > days:
         return f"ended {day - days} day{'s' if day - days > 1 else ''} ago", None
-    return f"day {day} of {days}", 100 * day / days
+    left = days - day
+    return f"day {day} of {days} · {left or 'no'} day{'' if left == 1 else 's'} left", 100 * day / days
+
+
+def _pace(done: int, at: float) -> str:
+    """Done against the share of the cycle gone by: ahead, behind or on track, within 5 points."""
+    gap = round(done - at)
+    if abs(gap) <= 5:
+        return f"{done}% done vs {at:.0f}% of time · on track"
+    word = "ahead" if gap > 0 else "behind"
+    return f'{done}% done vs {at:.0f}% of time · <span class="pace-{word}">{word} {abs(gap)} pts</span>'
+
+
+def _burndown(cycle, counted, measure) -> str:
+    """What is left to do at the end of each day of the cycle so far, against the straight line from
+    everything at the start to nothing at the end. Empty for a cycle without both dates or not started."""
+    try:
+        start, end = date.fromisoformat(cycle.start_date or ""), date.fromisoformat(cycle.end_date or "")
+    except ValueError:
+        return ""
+    now = date.fromisoformat(today())
+    if now < start or end < start:
+        return ""
+    # ponytail: today's scope back cast over every day, items added or dropped mid cycle are not replayed;
+    # replay services.history() with created_at if scope change has to show
+    total = sum(measure(x) for x in counted) or 1
+    finished = [(x.completed_at.astimezone(timezone.utc).date(), measure(x)) for x in counted
+                if x.status == WorkItemStatus.DONE and x.completed_at]
+    days = (end - start).days + 1  # x runs from the start of the first day to the end of the last
+    w, h, left, top, bottom = 640, 180, 44, 12, 24
+    span_x, span_y = w - left - 8, h - top - bottom
+
+    def xy(day: int, remaining: float) -> str:
+        return f"{left + span_x * day / days:.1f},{top + span_y * (1 - remaining / total):.1f}"
+
+    last = min(now, end)
+    points = xy(0, total) + " " + " ".join(
+        xy(d + 1, total - sum(m for when, m in finished if when <= start + timedelta(days=d)))
+        for d in range((last - start).days + 1)
+    )
+    unit = "h" if any(x.estimate for x in counted) else " items"
+    remaining_now = total - sum(m for when, m in finished if when <= last)
+    label = f"Burndown: {remaining_now:g}{unit} of {total:g}{unit} left on {last.isoformat()}"
+    today_x = left + span_x * ((now - start).days + 1) / days
+    marker = f'<line class="b-today" x1="{today_x:.1f}" y1="{top}" x2="{today_x:.1f}" y2="{top + span_y}"/>' if now <= end else ""
+    svg = (
+        f'<svg class="burn" viewBox="0 0 {w} {h}" role="img" aria-label="{label}">'
+        f'<line class="b-axis" x1="{left}" y1="{top}" x2="{left}" y2="{top + span_y}"/>'
+        f'<line class="b-axis" x1="{left}" y1="{top + span_y}" x2="{w - 8}" y2="{top + span_y}"/>'
+        f'<line class="b-ideal" x1="{left}" y1="{top}" x2="{w - 8}" y2="{top + span_y}"/>{marker}'
+        f'<polyline class="b-actual" points="{points}"/>'
+        f'<text x="{left - 6}" y="{top + 4}" text-anchor="end">{total:g}</text>'
+        f'<text x="{left - 6}" y="{top + span_y}" text-anchor="end">0</text>'
+        f'<text x="{left}" y="{h - 6}">{start.isoformat()}</text>'
+        f'<text x="{w - 8}" y="{h - 6}" text-anchor="end">{end.isoformat()}</text></svg>'
+    )
+    return (
+        f'<div class="panel burndown"><div class="head">Burndown<small>{"hours" if unit == "h" else "items"} left · '
+        f'dashed is the ideal line</small></div><div class="body">{svg}</div></div>'
+    )
 
 
 def _summary(cycle, items, module_name: dict, colour: dict, live: bool = False) -> str:
@@ -203,6 +272,7 @@ def _summary(cycle, items, module_name: dict, colour: dict, live: bool = False) 
         figures.append(f"{cancelled} cancelled")
     when, at = _calendar(cycle)
     figures += [when] if when else []
+    pace = f'<div class="pace">{_pace(_pct(items), at)}</div>' if at is not None else ""
     marker = (
         f'<span class="today{" late" if at > 50 else ""}" style="left:{at:.1f}%" title="Today, {when}"></span>'
     ) if at is not None else ""
@@ -212,7 +282,7 @@ def _summary(cycle, items, module_name: dict, colour: dict, live: bool = False) 
     )
     progress = (
         f'<div class="panel"><div class="head">Progress<small>{"by estimate" if total_h else "by item count"}</small></div>'
-        f'<div class="body"><div class="hero"><b>{_pct(items)}%</b>complete</div><div class="figures">{" · ".join(figures)}</div>'
+        f'<div class="body"><div class="hero"><b>{_pct(items)}%</b>complete</div><div class="figures">{" · ".join(figures)}</div>{pace}'
         f'<div class="lane">{_split(counted, measure, vt="g" if live else "")}{marker}</div><div class="key">{key}</div></div></div>'
     )
 
@@ -234,7 +304,7 @@ def _summary(cycle, items, module_name: dict, colour: dict, live: bool = False) 
         '<div class="panel"><div class="head">Modules<small>done of items · estimate</small></div>'
         f'<div class="body">{"".join(rows)}</div></div>'
     )
-    return f'<div class="summary">{progress}{modules}</div>'
+    return f'<div class="summary">{progress}{modules}{_burndown(cycle, counted, measure)}</div>'
 
 
 def _pct(items) -> int:
