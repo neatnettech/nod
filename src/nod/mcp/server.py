@@ -12,7 +12,24 @@ from nod.infrastructure.database import create_session_factory, db_path
 from nod.infrastructure.repositories import ProjectRepository
 from nod.application.services import Services
 
-mcp = FastMCP("nod")
+INSTRUCTIONS = """nod tracks the work of the git repository it runs in (.nod/nod.db, one database for every
+worktree): start the server inside the repository.
+
+* Work items, such as NOD-12, are tasks, stories, bugs or epics; an epic groups the items that name it as parent.
+  An item moves backlog > todo > in_progress > done, with hold when blocked and cancelled as the way out.
+* Modules are areas of the product and cycles are releases or sprints, both named by slug; an item missing either
+  is orphaned. Dependencies say an item needs another done first; relations say two are related or duplicates.
+* A spec ref ties an item to the requirement it implements, such as KIOSK-4. Runs are the agent sessions working
+  on an item, each in a role such as backend or review.
+* Actors say who made a change: every write tool takes actor, NOD_ACTOR by default, and each write is logged in
+  the item's activity and in the operations journal (.nod/log).
+
+Tools: project_get first, to check the repository; work_item_list and board to find work; work_item_get for one
+item whole before working on it; work_item_create to file work before starting it; work_item_update to move,
+edit, append to and assign it; timeline for the cycles; dependency_graph for what blocks what. The nod CLI does
+the rest: modules and cycles, depends and relate, comments and labels, runs and spec sync."""
+
+mcp = FastMCP("nod", instructions=INSTRUCTIONS)
 
 
 def service():
@@ -66,13 +83,17 @@ def tool(write: bool = False):
                             items=list(dict.fromkeys(named + made)),
                         )
 
-        mcp.tool()(call)
+        mcp.tool(description=inspect.getdoc(fn))(call)  # the docstring without its indent
         return call
     return register
 
 
 @tool()
 def project_get() -> dict:
+    """The project this database tracks: its id, identifier (the prefix of every item, such as NOD), name and
+    description.
+
+    Use it first, to check the server sees the repository you expect. It takes no arguments."""
     session, svc = service()
     try:
         return {
@@ -93,6 +114,16 @@ def work_item_list(
     orphaned: bool = False,
     parent: str | None = None,
 ) -> list[dict]:
+    """The work items in identifier order, each with all its fields.
+
+    Use it to find work: what is open, what a module or a cycle holds, the children of an epic, or what still lacks
+    a module or a cycle. work_item_get gives one item whole, with its comments, labels and activity.
+
+    Arguments, all optional, combined:
+    * status: only the items in this status: backlog, todo, in_progress, hold, done or cancelled.
+    * module, cycle: only the items in the module or the cycle with this slug; an unknown slug is refused.
+    * orphaned: true for only the items missing a module or a cycle.
+    * parent: only the children of this epic, such as NOD-3."""
     from nod.domain.enums import WorkItemStatus
     session, svc = service()
     try:
@@ -112,6 +143,13 @@ def work_item_list(
 
 @tool()
 def work_item_get(identifier: str) -> dict:
+    """One work item whole, the same as nod task show --json: its fields, then its parent, children, status
+    history, assignee, labels, comments, relations, activity (every change with its actor), agent runs and spec_ref.
+
+    Use it before working on an item, to read what it asks and what happened to it so far.
+
+    Arguments:
+    * identifier: the item, such as NOD-12, in any case. An unknown one is refused."""
     session, svc = service()
     try:
         item = svc.items.get(svc.project.id, identifier)
@@ -141,7 +179,25 @@ def work_item_create(
     status: str | None = None,
     actor: str | None = None,
 ) -> dict:
-    """status: backlog, todo (default) or in_progress. Use in_progress when you start the work right away."""
+    """Create a work item and return it, with the identifier nod gave it, such as NOD-12.
+
+    Use it to file work before starting it, so every change has an item, and to file the bugs and follow ups found
+    on the way.
+
+    Arguments:
+    * title: what the work is. Required.
+    * type: task (default), story, bug or epic. An epic groups items: give it as their parent.
+    * priority: urgent, high, medium (default), low or no_priority.
+    * description: the details, what done means included.
+    * module, cycle: the slugs of the module and the cycle it belongs in; an unknown slug is refused.
+    * estimate: the hours it should take.
+    * branch, from_branch, to_branch: the branch the work happens on, the branch or tag it is cut from, and the
+      branch it merges into.
+    * due: the due date, YYYY-MM-DD.
+    * plan_path, memory_path: the plan and memory files an agent wrote for it.
+    * parent: the epic it belongs to, such as NOD-3.
+    * status: backlog, todo (default) or in_progress. Use in_progress when you start the work right away.
+    * actor: who makes the change, a member name added on first use. NOD_ACTOR by default."""
     from nod.domain.enums import WorkItemType, Priority
     session, svc = service()
     try:
@@ -179,11 +235,29 @@ def work_item_update(
     assignee: str | None = None,
     actor: str | None = None,
 ) -> dict:
-    """parent: epic identifier to attach to; an empty string detaches.
-    status moves one step at a time: backlog > todo > in_progress > done. hold (blocked) is entered from and left to
-    in_progress; in_progress and hold can go back to todo; done reopens to in_progress or todo; cancelled is
-    reachable from any open status. A refused move names the statuses that are allowed next.
-    started_at is stamped on the first move to in_progress, completed_at on done; pass ISO 8601 to backdate, an empty string to clear."""
+    """Change a work item and return it. Only the arguments given change, and each change is logged in the item's
+    activity with the actor.
+
+    Use it as the work goes: to move the item through its statuses, append notes, assign it, place it in a module
+    or a cycle, and record its branch.
+
+    Arguments:
+    * identifier: the item, such as NOD-12. Required.
+    * title, description: replace them. description_append adds a paragraph to the description instead.
+    * status: moves one step at a time: backlog > todo > in_progress > done. hold (blocked) is entered from and left
+      to in_progress; in_progress and hold can go back to todo; done reopens to in_progress or todo; cancelled is
+      reachable from any open status. A refused move names the statuses that are allowed next.
+    * priority: urgent, high, medium, low or no_priority.
+    * module, cycle: the slugs of the module and the cycle to place it in.
+    * branch, from_branch, to_branch: the branch the work happens on, the branch or tag it is cut from, and the
+      branch it merges into.
+    * due: the due date, YYYY-MM-DD; an empty string clears it.
+    * started_at, completed_at: started_at is stamped on the first move to in_progress, completed_at on done; pass
+      ISO 8601 to backdate, an empty string to clear.
+    * plan_path, memory_path: the plan and memory files an agent wrote for it; an empty string clears one.
+    * parent: the epic to attach it to, such as NOD-3; an empty string detaches it.
+    * assignee: the member it is assigned to, added on first use; an empty string clears it.
+    * actor: who makes the change, a member name added on first use. NOD_ACTOR by default."""
     session, svc = service()
     try:
         module_obj, cycle_obj = svc.scope(module, cycle)
@@ -202,6 +276,14 @@ def work_item_update(
 
 @tool()
 def board(module: str | None = None, cycle: str | None = None, orphaned: bool = False) -> dict:
+    """The work items by status, as on a kanban board: for each status, its items with their identifier, title,
+    priority, estimate, module, cycle and parent.
+
+    Use it for a quick view of what is in progress, what is blocked (hold) and what is next.
+
+    Arguments, all optional:
+    * module, cycle: only the items in the module or the cycle with this slug.
+    * orphaned: true for only the items missing a module or a cycle."""
     from nod.domain.enums import WorkItemStatus
     session, svc = service()
     try:
@@ -228,6 +310,11 @@ def board(module: str | None = None, cycle: str | None = None, orphaned: bool = 
 
 @tool()
 def timeline() -> list[dict]:
+    """The cycles with their slug, name, status, start and end dates, how many items each holds and their estimated
+    hours.
+
+    Use it to see the releases or sprints and pick the cycle new work belongs in, usually the active one. It takes
+    no arguments."""
     session, svc = service()
     try:
         rows = []
@@ -246,6 +333,16 @@ def timeline() -> list[dict]:
 
 @tool()
 def dependency_graph(module: str | None = None, cycle: str | None = None, orphaned: bool = False) -> dict:
+    """The dependency graph. Its nodes are the work items (the identifier as id, then title, status, priority,
+    branches, due date, overdue, what placement is missing, module and parent); an edge runs from an item to the
+    one it depends on (relation depends_on), or from a blocker to the item it blocks (relation blocks).
+
+    Use it to see what blocks what and what is ready to start. Scoped to a module or a cycle, a prerequisite
+    outside the scope is not drawn: its item lists it in needs_outside.
+
+    Arguments, all optional:
+    * module, cycle: only the items in the module or the cycle with this slug.
+    * orphaned: true for only the items missing a module or a cycle."""
     session, svc = service()
     try:
         g = svc.graph(*svc.scope(module, cycle), orphaned=orphaned)

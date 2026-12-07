@@ -1,5 +1,6 @@
 """nod-mcp: the write tools take an actor (NOD_ACTOR by default) and work_item_update an assignee, work_item_get
-returns what task show --json prints, and every write lands in the operations journal."""
+returns what task show --json prints, every write lands in the operations journal, and every tool says what it does
+under server instructions that say when to use it."""
 import json
 
 import pytest
@@ -104,3 +105,12 @@ async def test_a_call_through_the_protocol_journals_the_arguments_given(root):
         ["nod-mcp", "work_item_update", "identifier=NOD-1", "assignee=alice"],
     ], "the parameters left at their defaults are not listed"
     assert show(root, "NOD-1")["assignee"] == "alice"
+
+
+async def test_every_tool_says_what_it_does_and_the_instructions_when_to_use_it():
+    tools = await server.mcp.list_tools()
+    assert server.mcp.instructions.strip()
+    for t in tools:
+        assert t.description.strip(), f"{t.name} has no description"
+        assert [p for p in t.inputSchema["properties"] if p not in t.description] == [], f"{t.name} leaves arguments out"
+        assert t.name in server.mcp.instructions, f"the instructions never say when to use {t.name}"
