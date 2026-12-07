@@ -19,12 +19,17 @@ def db_path(cwd: Path | None = None) -> Path:
     """NOD_DB, else <main checkout>/.nod/nod.db (shared by every worktree), else <cwd>/.nod/nod.db."""
     if env := os.environ.get("NOD_DB"):
         return Path(env).expanduser().resolve()
+    return repo_root(cwd) / ".nod" / "nod.db"
+
+
+def repo_root(cwd: Path | None = None) -> Path:
+    """The root of the main checkout, shared by every worktree, else cwd: where .nod lives, and what nod init names
+    the project after, wherever NOD_DB puts the file."""
     cwd = cwd or Path.cwd()
     out = run_git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=cwd)  # no git: GitError
     common = Path(out.stdout.strip())
     # ponytail: bare repos and submodules (common dir not named .git) fall back to cwd
-    root = common.parent if out.returncode == 0 and common.name == ".git" else cwd
-    return root / ".nod" / "nod.db"
+    return common.parent if out.returncode == 0 and common.name == ".git" else cwd
 
 
 def database_url(db: Path) -> str:

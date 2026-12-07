@@ -48,6 +48,9 @@ git init
 nod init
 ```
 
+`nod init` names the project after the folder of the main checkout, also when it runs in
+a worktree or with `NOD_DB` putting the database elsewhere; `--name` gives it another name.
+
 ## Concepts
 
 * **Modules** group work by area: `nod module add "Vault"`

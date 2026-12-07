@@ -39,6 +39,7 @@ def test_worktree_and_subdirectory_share_the_main_checkout_db(tmp_path):
     init = run("init", cwd=wt)
     assert init.returncode == 0, init.stderr
     assert str(db) in init.stdout.replace("\n", "")
+    assert json.loads(run("export", cwd=wt).stdout)["projects"][0]["name"] == "main", "the main checkout names it"
     assert run("task", "add", "From worktree", cwd=wt).returncode == 0
     assert run("task", "add", "From subdirectory", cwd=sub).returncode == 0
     for cwd in (main, wt, sub):
@@ -74,6 +75,19 @@ def test_nod_db_redirects_init_and_reads(tmp_path, monkeypatch):
     assert json.loads(board.stdout)["todo"][0]["title"] == "Redirected"
     assert db.exists()
     assert not (repo / ".nod").exists()
+
+
+def test_init_under_nod_db_names_the_project_after_the_main_checkout(tmp_path, monkeypatch):
+    """Not after the folders around the database file, nor the worktree init runs in; --name still wins."""
+    main, wt = tmp_path / "main", tmp_path / "wt"
+    main.mkdir()
+    git("init", cwd=main)
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-m", "init", cwd=main)
+    git("worktree", "add", str(wt), cwd=main)
+    for db, args, name in (("a.db", (), "main"), ("b.db", ("--name", "Kiosk"), "Kiosk")):
+        monkeypatch.setenv("NOD_DB", str(tmp_path / "plans" / "nod" / db))  # plans: the file's grandparent
+        assert run("init", *args, cwd=wt).returncode == 0
+        assert json.loads(run("export", cwd=wt).stdout)["projects"][0]["name"] == name
 
 
 def test_create_task_recovers_from_a_stale_sequence(tmp_path, monkeypatch):
