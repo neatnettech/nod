@@ -92,8 +92,8 @@ def depends(source: str, target: str, actor: str = typer.Option(None, "--as", he
     """Record that a work item depends on another."""
     session, project = require_project()
     try:
-        Services(session, project).add_dependency(source, target, actor=actor)
-        console.print(f"{source} depends on {target}", style="green")
+        added = Services(session, project).add_dependency(source, target, actor=actor)
+        console.print(f"{source} depends on {target}" + ("" if added else " (already recorded)"), style="green")
     except NodError as exc:
         raise typer.BadParameter(str(exc))
     finally:

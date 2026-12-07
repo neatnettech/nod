@@ -403,8 +403,10 @@ class Services:
                         carried.append(name)
                 for name in remove:
                     if name in carried:
-                        self.session.delete(self.session.get(WorkItemLabelModel, (str(item.id), self._label_id(name))))
-                        self._log(item, "label_removed", {"label": name}, actor)
+                        # another process may have removed the same link since label_names(): then nothing to log
+                        if link := self.session.get(WorkItemLabelModel, (str(item.id), self._label_id(name))):
+                            self.session.delete(link)
+                            self._log(item, "label_removed", {"label": name}, actor)
                         carried.remove(name)
                 self.session.commit()
                 return sorted(carried)
@@ -515,7 +517,8 @@ class Services:
             if (seconds := stage_seconds(changes).get(WorkItemStatus.IN_PROGRESS.value))
         }
 
-    def add_dependency(self, source: str, target: str, actor=None):
+    def add_dependency(self, source: str, target: str, actor=None) -> bool:
+        """False when that dependency was already recorded."""
         source_item = self.items.get(self.project.id, source)
         target_item = self.items.get(self.project.id, target)
         if not source_item or not target_item:
@@ -526,8 +529,9 @@ class Services:
         if not nx.is_directed_acyclic_graph(graph):
             raise DependencyCycleError("Dependency would create a cycle.")
 
-        self._relate(source_item, target_item, RelationType.DEPENDS_ON, actor)
+        added = self._relate(source_item, target_item, RelationType.DEPENDS_ON, actor)
         self.session.commit()
+        return added
 
     def _dependency_graph(self):
         graph = nx.DiGraph()

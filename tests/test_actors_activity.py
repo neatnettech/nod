@@ -171,7 +171,7 @@ def test_relate_and_depends_are_logged_and_shown_both_ways(tmp_path):
     assert "already recorded" in nod(root, "relate", "nod-2", "NOD-1"), "related_to either way round is one relation"
     nod(root, "relate", "NOD-3", "NOD-1", "--type", "duplicates")
     nod(root, "depends", "NOD-2", "NOD-3", "--as", "gus")
-    nod(root, "depends", "NOD-2", "NOD-3")  # recorded already: no second row, no event
+    assert "already recorded" in nod(root, "depends", "NOD-2", "NOD-3"), "no second row, no event"
     refused = run("relate", "NOD-1", "NOD-2", "--type", "depends_on", cwd=root)
     assert refused.returncode != 0 and "is a dependency" in refused.stderr.replace("\n", " ")
     for args in (("NOD-1", "NOD-2", "--type", "nope"), ("NOD-1", "NOD-1"), ("NOD-1", "NOD-9")):
@@ -238,4 +238,23 @@ def test_a_label_another_writer_made_meanwhile_is_reread(tmp_path, monkeypatch):
     assert services.label_task("NOD-1", add=["api"], actor="ivy") == ["api"]
     assert raced == ["api"]
     assert services.label_names() == {services.items.get(services.project.id, n).id: ["api"] for n in ("NOD-1", "NOD-2")}
+    services.session.close()
+
+
+def test_a_label_another_writer_removed_meanwhile_is_left_alone(tmp_path, monkeypatch):
+    services, factory = project(tmp_path)
+    services.create_task("Ours")
+    with factory() as other:
+        Services(other, services.project).label_task("NOD-1", add=["api"])
+    stale = services.label_names()  # our read: NOD-1 carries api
+
+    def label_names():  # another process removes it between our read and our write
+        with factory() as other:
+            Services(other, services.project).label_task("NOD-1", remove=["api"], actor="gus")
+        return stale
+
+    monkeypatch.setattr(services, "label_names", label_names)
+    assert services.label_task("NOD-1", remove=["api"], actor="ivy") == []
+    removed = [e["actor"] for e in services.activity(services.items.get(services.project.id, "NOD-1")) if e["event"] == "label_removed"]
+    assert removed == ["gus"], "logged once, by the writer that removed it"
     services.session.close()
