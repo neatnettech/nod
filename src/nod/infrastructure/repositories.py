@@ -110,7 +110,7 @@ class WorkItemRepository:
 
     def list(
         self, project_id: UUID, status=None, module=None, cycle=None, priority=None, type_=None,
-        orphaned: bool = False, parent=None, labels=(),
+        orphaned: bool = False, parent=None, labels=(), spec=None,
     ) -> list[WorkItem]:
         stmt = select(WorkItemModel).where(WorkItemModel.project_id == str(project_id)).order_by(WorkItemModel.sequence_id)
         if status:
@@ -125,6 +125,8 @@ class WorkItemRepository:
             stmt = stmt.where(WorkItemModel.type == type_.value)
         if parent:
             stmt = stmt.where(WorkItemModel.parent_id == str(parent.id))
+        if spec:
+            stmt = stmt.where(WorkItemModel.spec_ref == spec)
         if orphaned:  # not yet placed: no module, or not in any cycle
             stmt = stmt.where(or_(WorkItemModel.module_id.is_(None), WorkItemModel.cycle_id.is_(None)))
         for name in labels:  # every label given, not any of them
@@ -167,6 +169,7 @@ class WorkItemRepository:
             completed_at=item.completed_at,
             plan_path=item.plan_path,
             memory_path=item.memory_path,
+            spec_ref=item.spec_ref,
         ))
 
     def update(self, item: WorkItem) -> None:
@@ -191,6 +194,7 @@ class WorkItemRepository:
         row.completed_at = item.completed_at
         row.plan_path = item.plan_path
         row.memory_path = item.memory_path
+        row.spec_ref = item.spec_ref
 
     def _to_domain(self, r: WorkItemModel) -> WorkItem:
         return WorkItem(
@@ -207,5 +211,5 @@ class WorkItemRepository:
             created_at=r.created_at and r.created_at.replace(tzinfo=timezone.utc),
             started_at=r.started_at and r.started_at.replace(tzinfo=timezone.utc),
             completed_at=r.completed_at and r.completed_at.replace(tzinfo=timezone.utc),
-            plan_path=r.plan_path, memory_path=r.memory_path,
+            plan_path=r.plan_path, memory_path=r.memory_path, spec_ref=r.spec_ref,
         )

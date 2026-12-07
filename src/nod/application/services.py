@@ -6,15 +6,18 @@ from uuid import UUID, uuid4
 
 import networkx as nx
 from sqlalchemy import and_, literal_column, or_, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 
 from nod.domain.enums import (
     INITIAL_STATUSES,
+    RUN_ENDED,
     TRANSITIONS,
     CycleStatus,
     ModuleStatus,
     Priority,
     RelationType,
+    RunStatus,
     WorkItemStatus,
     WorkItemType,
 )
@@ -23,6 +26,7 @@ from nod.domain.errors import DependencyCycleError, NotFoundError, ValidationErr
 from nod.domain.models import Cycle, Module, StatusChange, WorkItem
 from nod.infrastructure.models import (
     ActivityModel,
+    AgentRunModel,
     CommentModel,
     LabelModel,
     MemberModel,
@@ -73,6 +77,13 @@ def work_item_status(value) -> WorkItemStatus:
         return WorkItemStatus(value)
     except ValueError:
         raise ValidationError(f"Unknown status {value!r}. Use one of: {_names(WorkItemStatus)}.") from None
+
+
+def run_status(value) -> RunStatus:
+    try:
+        return RunStatus(value)
+    except ValueError:
+        raise ValidationError(f"Unknown run status {value!r}. Use one of: {', '.join(RunStatus)}.") from None
 
 
 def stage_seconds(changes) -> dict[str, float]:
@@ -169,7 +180,7 @@ class Services:
         self.session.commit()
         return cycle
 
-    def create_task(self, title: str, description=None, type_=WorkItemType.TASK, priority=Priority.MEDIUM, module=None, cycle=None, estimate=None, status=None, branch=None, from_branch=None, to_branch=None, due=None, plan=None, memory=None, parent=None, actor=None):
+    def create_task(self, title: str, description=None, type_=WorkItemType.TASK, priority=Priority.MEDIUM, module=None, cycle=None, estimate=None, status=None, branch=None, from_branch=None, to_branch=None, due=None, plan=None, memory=None, parent=None, spec=None, actor=None):
         if not title.strip():
             raise ValidationError("Task title cannot be empty.")
         status = work_item_status(status) if status else WorkItemStatus.TODO
@@ -196,6 +207,7 @@ class Services:
                 started_at=now if status is WorkItemStatus.IN_PROGRESS else None,
                 plan_path=plan or None,
                 memory_path=memory or None,
+                spec_ref=self._spec(spec or ""),  # checked on every try: a lost race rereads the winner
             )
             self.items.add(item)
             try:
@@ -213,7 +225,7 @@ class Services:
         self, identifier: str, title=None, description=None, append=None,
         status=None, priority=None, module=None, cycle=None, branch=None, estimate=None,
         from_branch=None, to_branch=None, due=None, completed=None, plan=None, memory=None,
-        parent=None, clear_parent: bool = False, started=None, assignee=None, actor=None,
+        parent=None, clear_parent: bool = False, started=None, assignee=None, spec=None, actor=None,
     ):
         item = self._item(identifier)
         before = self._shown(item)
@@ -259,6 +271,10 @@ class Services:
             item.plan_path = plan or None
         if memory is not None:
             item.memory_path = memory or None
+        if spec is not None:
+            # ponytail: another writer setting the same ref meanwhile fails our commit on the unique index (an
+            # IntegrityError, nothing stored); wrap the commit if that race ever needs a kinder message
+            item.spec_ref = self._spec(spec, item)
         if estimate is not None:
             item.estimate = estimate
         if assignee is not None:
@@ -271,7 +287,7 @@ class Services:
             "estimate": estimate, "branch": branch, "from_branch": from_branch, "to_branch": to_branch, "due": due,
             # only stamps given by hand: the ones a move sets belong to its status event
             "started_at": started, "completed_at": completed, "plan": plan, "memory": memory,
-            "parent": parent or clear_parent or None, "assignee": assignee,
+            "parent": parent or clear_parent or None, "assignee": assignee, "spec": spec,
         }
         for field, value in asked.items():
             # a description event says what was set; text appended after it is an event of its own
@@ -289,6 +305,19 @@ class Services:
             raise NotFoundError(f"Work Item not found: {identifier}")
         return item
 
+    def _spec(self, value: str, item=None) -> str | None:
+        """A spec ref as stored: stripped, None when empty. One that another item of the project carries is refused."""
+        value = value.strip() or None
+        if value:
+            stmt = select(WorkItemModel.identifier).where(
+                WorkItemModel.project_id == str(self.project.id), WorkItemModel.spec_ref == value
+            )
+            if item is not None:
+                stmt = stmt.where(WorkItemModel.id != str(item.id))
+            if other := self.session.scalar(stmt):
+                raise ValidationError(f"{value} is already the spec of {other}.")
+        return value
+
     def _shown(self, item) -> dict:
         """The fields task set changes, as the activity log names them: slugs, identifiers and names, never ids.
         An empty text is the same as none."""
@@ -303,7 +332,7 @@ class Services:
             "started_at": item.started_at and item.started_at.isoformat(),
             "completed_at": item.completed_at and item.completed_at.isoformat(),
             "plan": item.plan_path, "memory": item.memory_path, "parent": parent and parent.identifier,
-            "assignee": self.member_names().get(item.assignee_id),
+            "assignee": self.member_names().get(item.assignee_id), "spec": item.spec_ref,
         }
 
     def _member(self, name: str | None) -> str | None:
@@ -311,16 +340,18 @@ class Services:
         name = (name or "").strip()
         if not name:
             return None
-        row = self.session.scalar(
-            select(MemberModel).where(MemberModel.project_id == str(self.project.id), MemberModel.name == name).limit(1)
+        find = select(MemberModel.id).where(MemberModel.project_id == str(self.project.id), MemberModel.name == name)
+        if found := self.session.scalar(find):
+            return found
+        # Another process may make this member between our read and our insert. The unique (project_id, name) turns
+        # its row into a conflict our insert skips, then we reread theirs. Catching the IntegrityError instead would
+        # roll back the caller's whole write: pysqlite gives no working savepoint. The insert runs here, ahead of the
+        # rows that point at the member, as a flush orders inserts by class, not by foreign key.
+        self.session.execute(
+            sqlite_insert(MemberModel).values(id=str(uuid4()), project_id=str(self.project.id), name=name)
+            .on_conflict_do_nothing()
         )
-        if row is None:
-            # ponytail: members has no unique (project_id, name), so two first uses at the same instant make two
-            # rows of one name; a unique index (a schema change) closes that
-            row = MemberModel(id=str(uuid4()), project_id=str(self.project.id), name=name)
-            self.session.add(row)
-            self.session.flush()  # a flush inserts by class name, not by foreign key: the member goes first
-        return row.id
+        return self.session.scalar(find)
 
     def member_names(self) -> dict[UUID, str]:
         rows = self.session.execute(
@@ -467,6 +498,94 @@ class Services:
             {"type": row.relation_type, "item": ident.get(row.source_work_item_id), "direction": "incoming"}
             for row in rows
         ]
+
+    def add_run(self, identifier: str, role: str, session: str, name=None, actor=None) -> dict:
+        """Record that an agent session works on an item in a role, status running. A session that already has a
+        run reopens it: running again, ended_at cleared. It cannot take another item or role."""
+        role, session, name = role.strip(), session.strip(), (name or "").strip() or None
+        if not role or not session:
+            raise ValidationError("A run needs a role, such as backend, test, review or lead, and a session id.")
+        item = self._item(identifier)
+        for attempt in range(2):  # another process added the same session between our read and our write: reread once
+            run = self._run(session)
+            try:
+                if run is None:
+                    now = utcnow()
+                    run = AgentRunModel(
+                        project_id=str(self.project.id), work_item_id=str(item.id), role=role, session_id=session,
+                        name=name, status=RunStatus.RUNNING.value, started_at=now,
+                    )
+                    self.session.add(run)
+                    self._log(item, "run_added", {"role": role, "session": session, "name": name}, actor, now)
+                elif (run.work_item_id, run.role) != (str(item.id), role):
+                    taken = self.items.get_by_id(UUID(run.work_item_id))
+                    raise ValidationError(
+                        f"Session {session} is the {run.role} run of {taken.identifier}: a session runs one item in one role."
+                    )
+                else:
+                    self._move_run(run, item, RunStatus.RUNNING, actor)
+                self.session.commit()
+                return self._run_view(run, item.identifier)
+            except IntegrityError:
+                self.session.rollback()
+                if attempt:
+                    raise
+
+    def set_run(self, session: str, status=None, summary=None, actor=None) -> dict:
+        """Move a run to another status, set its summary (an empty one clears it), or both."""
+        run = self._run(session)
+        if run is None:
+            raise NotFoundError(f"No run has session {session}.")
+        item = self.items.get_by_id(UUID(run.work_item_id))
+        if status is not None:
+            self._move_run(run, item, run_status(status), actor)
+        if summary is not None and (summary.strip() or None) != run.summary:
+            run.summary = summary.strip() or None
+            self._log(item, "run_summary", {"session": run.session_id, "summary": run.summary}, actor)
+        self.session.commit()
+        return self._run_view(run, item.identifier)
+
+    def find_run(self, session: str) -> dict | None:
+        run = self._run(session)
+        return run and self._run_view(run, self.items.get_by_id(UUID(run.work_item_id)).identifier)
+
+    def runs(self, item=None, status=None) -> list[dict]:
+        """Agent runs, oldest first: of one item or of the whole project, in one status or in any."""
+        stmt = (
+            select(AgentRunModel, WorkItemModel.identifier)
+            .join(WorkItemModel, WorkItemModel.id == AgentRunModel.work_item_id)
+            .where(AgentRunModel.project_id == str(self.project.id))
+            .order_by(AgentRunModel.started_at, literal_column("agent_runs.rowid"))
+        )
+        if item is not None:
+            stmt = stmt.where(AgentRunModel.work_item_id == str(item.id))
+        if status is not None:
+            stmt = stmt.where(AgentRunModel.status == run_status(status).value)
+        return [self._run_view(run, identifier) for run, identifier in self.session.execute(stmt).all()]
+
+    def _run(self, session: str):
+        return self.session.scalar(select(AgentRunModel).where(
+            AgentRunModel.project_id == str(self.project.id), AgentRunModel.session_id == session.strip()
+        ))
+
+    def _move_run(self, run, item, new: RunStatus, actor) -> None:
+        """One status move of a run, logged on its item. ended_at is stamped on done, failed and stopped and cleared
+        on the others. The same status is a no op."""
+        if run.status == new.value:
+            return
+        now = utcnow()
+        self._log(item, "run_status", {"session": run.session_id, "from": run.status, "to": new.value}, actor, now)
+        run.status = new.value
+        run.ended_at = now if new in RUN_ENDED else None
+
+    @staticmethod
+    def _run_view(run, identifier: str) -> dict:
+        # SQLite hands DateTime(timezone=True) back naive; it was written as UTC
+        return {
+            "item": identifier, "role": run.role, "session": run.session_id, "name": run.name, "status": run.status,
+            "started_at": run.started_at.replace(tzinfo=timezone.utc),
+            "ended_at": run.ended_at and run.ended_at.replace(tzinfo=timezone.utc), "summary": run.summary,
+        }
 
     def _move(self, item, new: WorkItemStatus, actor=None) -> None:
         """Apply one allowed status change and the timestamps that follow from it. The same status is a no op."""

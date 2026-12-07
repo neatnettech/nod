@@ -11,7 +11,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from nod.application.services import Services, is_overdue, missing_placement
 from nod.domain.enums import ModuleStatus, Priority, WorkItemStatus, WorkItemType
 from nod.domain.errors import NodError
-from nod.infrastructure.database import create_schema, create_session_factory, db_path
+from nod.infrastructure.database import (
+    create_schema, create_session_factory, db_path, export_database, import_database,
+)
 from nod.infrastructure.repositories import ProjectRepository
 from nod.infrastructure.git import GitService
 
@@ -19,15 +21,18 @@ app = typer.Typer(no_args_is_help=True)
 module_app = typer.Typer(no_args_is_help=True, help="Manage modules.")
 cycle_app = typer.Typer(no_args_is_help=True, help="Manage cycles.")
 task_app = typer.Typer(no_args_is_help=True, help="Manage work items.")
+run_app = typer.Typer(no_args_is_help=True, help="Track the agent sessions working on items.")
 app.add_typer(module_app, name="module")
 app.add_typer(cycle_app, name="cycle")
 app.add_typer(task_app, name="task")
+app.add_typer(run_app, name="run")
 
 console = Console(markup=False)  # stored titles and names are data, never Rich markup
 
 _UNITS = {"h": 1, "m": 1 / 60, "d": 8}
 
 AS_HELP = "Who makes this change: a member name, added to the project on first use. Logged with the change."
+SPEC_HELP = "The requirement the item implements, such as KIOSK-4; unique in the project."
 
 
 def require_project():
@@ -85,6 +90,41 @@ def init(identifier: str = typer.Option("NOD", "--identifier"), name: str = type
         session.commit()
     session.close()
     console.print("Initialized Nod in", db, style="green")
+
+
+@app.command("export")
+def export(out: Path = typer.Option(None, "--out", help="File to write, its folder made when missing. Default: stdout.")):
+    """Every table as JSON, a backup that nod import loads back."""
+    session, _ = require_project()
+    try:
+        text = json.dumps(export_database(session), indent=2)
+    finally:
+        session.close()
+    if out is None:
+        typer.echo(text)
+        return
+    out = out.expanduser()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text + "\n", encoding="utf-8")
+    console.print("Wrote", out, style="green")
+
+
+@app.command("import")
+def import_(file: Path = typer.Argument(..., help="A file written by nod export.")):
+    """Load a nod export into a new database, keeping every id. Run it where nod init would run, instead of it:
+    a database that already has a project is refused."""
+    if not GitService(Path.cwd()).is_repository():
+        raise typer.BadParameter("Current directory is not a Git repository.")
+    try:
+        data = json.loads(file.expanduser().read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(f"Cannot read {file}: {exc}")
+    db = db_path()
+    try:
+        count = import_database(db, data)
+    except NodError as exc:
+        raise typer.BadParameter(str(exc))
+    console.print(f"Imported {count} rows into", db, style="green")
 
 
 @app.command("depends")
@@ -605,6 +645,7 @@ def task_add(
     plan: str = typer.Option(None, "--plan", help="Path to an agent's plan file for this item."),
     memory: str = typer.Option(None, "--memory", help="Path to an agent's memory file for this item."),
     parent: str = typer.Option(None, "--parent", help="Epic this item belongs to, e.g. OSS-110."),
+    spec: str = typer.Option(None, "--spec", help=SPEC_HELP),
     actor: str = typer.Option(None, "--as", help=AS_HELP),
     as_json: bool = typer.Option(False, "--json"),
 ):
@@ -618,7 +659,7 @@ def task_add(
             estimate=_parse_hours(estimate),
             status=status,
             branch=branch, from_branch=from_branch, to_branch=to_branch, due=due,
-            plan=plan, memory=memory, parent=services.parent(parent), actor=actor,
+            plan=plan, memory=memory, parent=services.parent(parent), spec=spec, actor=actor,
         )
         output(result, as_json)
     except NodError as exc:
@@ -649,6 +690,7 @@ def task_set(
     parent: str = typer.Option(None, "--parent", help="Epic this item belongs to, e.g. OSS-110."),
     no_parent: bool = typer.Option(False, "--no-parent", help="Detach the item from its epic."),
     assignee: str = typer.Option(None, "--assignee", help="Member the item is assigned to, added on first use; an empty value clears it."),
+    spec: str = typer.Option(None, "--spec", help=SPEC_HELP + " An empty value clears it."),
     actor: str = typer.Option(None, "--as", help=AS_HELP),
     as_json: bool = typer.Option(False, "--json"),
 ):
@@ -664,7 +706,7 @@ def task_set(
             branch=branch, estimate=_parse_hours(estimate),
             from_branch=from_branch, to_branch=to_branch, due=due,
             started=started_at, completed=completed_at, plan=plan, memory=memory,
-            parent=services.parent(parent), clear_parent=no_parent, assignee=assignee, actor=actor,
+            parent=services.parent(parent), clear_parent=no_parent, assignee=assignee, spec=spec, actor=actor,
         )
         output(result, as_json)
     except NodError as exc:
@@ -709,10 +751,12 @@ def task_label(
 
 
 def _detail(payload: dict) -> str:
-    """One activity payload as a table cell: from → to for a change, else its values."""
-    if "to" in payload:
-        return " → ".join("" if v is None else str(v) for v in (payload.get("from"), payload["to"]))
-    return ", ".join(str(v) for v in payload.values())
+    """One activity payload as a table cell: its values, then from → to for a change (a run's session first)."""
+    rest = ", ".join(str(v) for k, v in payload.items() if k not in ("from", "to") and v is not None)
+    if "to" not in payload:
+        return rest
+    change = " → ".join("" if v is None else str(v) for v in (payload.get("from"), payload["to"]))
+    return f"{rest}: {change}" if rest else change
 
 
 @task_app.command("show")
@@ -736,7 +780,10 @@ def task_show(identifier: str = typer.Argument(...), as_json: bool = typer.Optio
                 {"identifier": k.identifier, "title": k.title, "status": k.status.value} for k in kids
             ]
             data["history"] = [{"from": c.from_status, "to": c.to_status, "at": str(c.at)} for c in history]
-            data |= {"assignee": assignee, "labels": labels, "comments": comments, "relations": relations, "activity": activity}
+            data |= {
+                "assignee": assignee, "labels": labels, "comments": comments, "relations": relations,
+                "activity": activity, "runs": services.runs(item=result),
+            }
             typer.echo(json.dumps(data, indent=2, default=str))  # default: the timestamps print like history's
             return
         console.print(result)
@@ -783,6 +830,7 @@ def task_list(
     orphaned: bool = typer.Option(False, "--orphaned", help="Only items missing a module or a cycle."),
     parent: str = typer.Option(None, "--parent", help="Only children of this epic, e.g. OSS-110."),
     label: list[str] = typer.Option(None, "--label", help="Only items carrying this label. Repeatable: an item must carry every one."),
+    spec: str = typer.Option(None, "--spec", help="Only the item implementing this requirement, such as KIOSK-4."),
     as_json: bool = typer.Option(False, "--json"),
 ):
     session, project = require_project()
@@ -803,6 +851,7 @@ def task_list(
             orphaned=orphaned,
             parent=parent_obj,
             labels=label or (),
+            spec=spec,
         )
         names = services.member_names()
         if as_json:
@@ -827,3 +876,95 @@ def task_list(
         console.print(table)
     finally:
         session.close()
+
+
+def _run_line(run: dict) -> str:
+    return f"{run['item']} {run['role']}: {run['status']} (session {run['session']})"
+
+
+@run_app.command("add")
+def run_add(
+    identifier: str = typer.Argument(...),
+    role: str = typer.Option(..., "--role", help="What the session does on the item, such as backend, test, review or lead."),
+    session_id: str = typer.Option(..., "--session", help="The agent's session id, such as Claude Code's."),
+    name: str = typer.Option(None, "--name", help='The session name, such as "OSS-412 backend".'),
+    actor: str = typer.Option(None, "--as", help=AS_HELP),
+):
+    """Record that an agent session works on an item, status running. A session that already has a run reopens it."""
+    session, project = require_project()
+    try:
+        console.print(_run_line(Services(session, project).add_run(identifier, role, session_id, name=name, actor=actor)), style="green")
+    except NodError as exc:
+        raise typer.BadParameter(str(exc))
+    finally:
+        session.close()
+
+
+@run_app.command("set")
+def run_set(
+    session_id: str = typer.Argument(..., help="The run's session id."),
+    status: str = typer.Option(None, "--status", help="running, idle, done, failed or stopped; the last three stamp ended_at."),
+    summary: str = typer.Option(None, "--summary", help="What the run did; an empty value clears it."),
+    actor: str = typer.Option(None, "--as", help=AS_HELP),
+):
+    """Move a run to another status, set its summary, or both."""
+    session, project = require_project()
+    try:
+        run = Services(session, project).set_run(session_id, status=status, summary=summary, actor=actor)
+        console.print(_run_line(run), style="green")
+    except NodError as exc:
+        raise typer.BadParameter(str(exc))
+    finally:
+        session.close()
+
+
+@run_app.command("list")
+def run_list(
+    item: str = typer.Option(None, "--item", help="Only the runs on this item, e.g. OSS-412."),
+    status: str = typer.Option(None, "--status", help="Only runs in this status."),
+    as_json: bool = typer.Option(False, "--json"),
+):
+    """Agent runs, oldest first."""
+    session, project = require_project()
+    try:
+        services = Services(session, project)
+        item_obj = services.items.get(project.id, item) if item else None
+        if item and not item_obj:
+            raise typer.BadParameter(f"Work item not found: {item}")
+        try:
+            runs = services.runs(item=item_obj, status=status)
+        except NodError as exc:
+            raise typer.BadParameter(str(exc))
+        if as_json:
+            typer.echo(json.dumps(runs, indent=2, default=str))
+            return
+        table = Table("Item", "Role", "Status", "Session", "Name", "Started (UTC)", "Ended (UTC)")
+        for r in runs:
+            table.add_row(
+                r["item"], r["role"], r["status"], r["session"], r["name"] or "",
+                r["started_at"].strftime("%Y-%m-%d %H:%M:%S"),
+                r["ended_at"].strftime("%Y-%m-%d %H:%M:%S") if r["ended_at"] else "",
+            )
+        console.print(table)
+    finally:
+        session.close()
+
+
+@run_app.command("find")
+def run_find(
+    session_id: str = typer.Option(..., "--session", help="The session id to look up."),
+    as_json: bool = typer.Option(False, "--json"),
+):
+    """The run of one session, with its item and role. A session nod does not know exits 1 and prints nothing,
+    so a hook can test it on every prompt."""
+    try:
+        session, project = require_project()
+    except typer.BadParameter:  # no nod here: no session of ours either
+        raise typer.Exit(1)
+    try:
+        run = Services(session, project).find_run(session_id)
+    finally:
+        session.close()
+    if run is None:
+        raise typer.Exit(1)
+    typer.echo(json.dumps(run, indent=2, default=str) if as_json else _run_line(run))

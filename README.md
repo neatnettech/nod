@@ -78,9 +78,15 @@ nod init
   `nod task set NOD-3 --plan ~/.claude/plans/x.md --memory .claude/memory/nod.md`
   (an empty value clears it), so a fresh session can pick the work back up
 * **Actors** say who made a change, so a team of agents leaves a trail: `--as <name>` on
-  `task add`, `task set`, `task comment`, `task label`, `relate` and `depends`. The name is
-  a member of the project, added on first use and matched exactly after that. Without
-  `--as` the change has no actor
+  `task add`, `task set`, `task comment`, `task label`, `relate`, `depends`, `run add` and
+  `run set`. The name is a member of the project, added on first use and matched exactly
+  after that. A project has one member per name: two first uses at the same instant make one
+  member (a database from before this rule had its duplicates merged into the oldest when it
+  upgraded). Without `--as` the change has no actor
+* **Spec refs** tie an item to the requirement it implements: `--spec KIOSK-4` on `task add`
+  and `task set` (an empty value clears it). A ref belongs to at most one item of the project,
+  so setting one that another item carries is refused. `nod task list --spec KIOSK-4` finds
+  the item, and `task list --json` and `task show --json` carry the ref as `spec_ref`
 * **Assignee**: `nod task set NOD-3 --assignee alice` (an empty value clears it).
   `task list` and `task show` name the assignee; the list gets its column once someone is
   assigned
@@ -103,7 +109,7 @@ nod init
   * `status` `{"from", "to"}`, one per move: the status history (`history` keeps the moves alone)
   * one event per field `task set` changed, named after the field: `title`, `description`,
     `priority`, `module`, `cycle`, `estimate`, `branch`, `from_branch`, `to_branch`, `due`,
-    `started_at`, `completed_at`, `plan`, `memory`, `parent` and `assignee`, each
+    `started_at`, `completed_at`, `plan`, `memory`, `parent`, `assignee` and `spec`, each
     `{"from", "to"}` with module and cycle by slug, parent by identifier and assignee by
     name. A field set to the value it had logs nothing, and `started_at` and `completed_at`
     are logged only when given by hand: the stamps a move sets belong to its `status` event
@@ -112,12 +118,65 @@ nod init
   * `label_added` and `label_removed` `{"label"}`
   * `relation_added` `{"type", "item"}`, on the item the relation starts from, for `relate`
     and `depends` alike
+  * `run_added` `{"role", "session", "name"}`, `run_status` `{"session", "from", "to"}` (a
+    reopened run included) and `run_summary` `{"session", "summary"}` for agent runs
 
 `nod task show --json` returns the item's fields with `parent`, `children`, `history`,
 `assignee`, `labels` (names), `comments` (`[{author, body, created_at}]`, oldest first),
 `relations` (`[{type, item, direction}]`, `outgoing` where the item is the source and
-`incoming` where it is the target) and `activity` (`[{at, actor, event, payload}]`, oldest
-first). `nod task list --json` adds `assignee` and `labels` to every item.
+`incoming` where it is the target), `activity` (`[{at, actor, event, payload}]`, oldest
+first) and `runs` (`[{item, role, session, name, status, started_at, ended_at, summary}]`,
+oldest first). `nod task list --json` adds `assignee` and `labels` to every item.
+
+## Agent runs
+
+Each agent session working an item is a run: a role (`backend`, `test`, `review`, `lead` or
+any other word), the session id (Claude Code's), an optional name, a status (`running`,
+`idle`, `done`, `failed` or `stopped`) and a summary. An item may have several runs, several
+of one role too.
+
+```bash
+nod run add OSS-412 --role backend --session "$SESSION_ID" --name "OSS-412 backend" --as lead
+nod run set "$SESSION_ID" --status done --summary "Kiosk class list built" --as lead
+nod run list --item OSS-412 --status running --json
+nod run find --session "$SESSION_ID" --json
+```
+
+* `run add` starts a run as `running` and stamps `started_at`. A session that already has a
+  run reopens it instead: `running` again, `ended_at` cleared, the first start kept, logged
+  as a status move (a run still running is left as it is). A session runs one item in one
+  role, so `run add` naming another item or role for a known session is refused
+* `run set` moves a run to any status: `done`, `failed` and `stopped` stamp `ended_at`,
+  `running` and `idle` clear it. `--summary` says what the run did (an empty value clears it)
+* `run list` shows the runs oldest first, cut by `--item` and `--status`
+* `run find` prints the run of one session with its item and role. A session nod does not
+  know, or a repository without nod, exits 1 with nothing on stdout, so a hook can test it
+  on every prompt
+* Every run write is logged on its item with the `--as` actor (see Activity above).
+  `run list --json`, `run find --json` and the `runs` of `task show --json` give runs the
+  same shape: `{item, role, session, name, status, started_at, ended_at, summary}`
+
+## Backup and restore
+
+`nod export` writes every table as JSON: one key per table holding its rows as objects, in
+the order they were written, plus `schema_version` and `exported_at`. It reads a single
+snapshot, so a write an agent commits while the export runs is in the file whole or not at
+all. `--out FILE` writes a file instead of stdout and makes its folder when missing.
+
+`nod import FILE` loads an export into a new database, keeping every id. Run it where you
+would run `nod init`, instead of it: in a git repository with no nod project yet, or with
+`NOD_DB` pointing at a new file. A database that already has a project is refused, so is an
+export from a newer nod, and a file that does not load leaves the database as it was. An
+export loaded with `nod import` and exported again gives the same tables.
+
+A nightly backup, run from inside the repository by whatever scheduler you use (nod installs
+none):
+
+```bash
+nod export --out ~/nod-backups/nod-$(date +%F).json
+```
+
+In a crontab line, write the `%` as `\%`.
 
 ## Views
 
@@ -245,7 +304,11 @@ to an agent started inside `tmp/sandbox`.
 
 Schema changes ship as append only `MIGRATIONS` in
 `src/nod/infrastructure/database.py`, tracked by SQLite's `user_version`, so an
-existing `.nod/nod.db` upgrades in place on its next command.
+existing `.nod/nod.db` upgrades in place on its next command. An entry is one statement
+or a tuple of them; every statement must be safe to run again and change nothing on a
+new database, which runs every entry after `create_all`. To rehearse a migration on a copy
+of a real database, set `NOD_REHEARSAL_DB` to its path and run
+`pytest tests/test_runs_spec_export.py`: the copy goes to `tmp/` and is removed afterwards.
 
 Releases: tag a version (`v0.1.0-rc.1`, then `v0.1.0`) and push it. The
 `publish` workflow builds the version from the tag and publishes to PyPI via
