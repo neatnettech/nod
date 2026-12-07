@@ -478,9 +478,18 @@ describes what it does, when to use it and its arguments, and the server gives i
 client instructions on nod's model (items, epics, modules, cycles, spec refs, runs and
 actors) and on which tool to use when.
 
+Modules and cycles are listed, made and changed with `module_list`, `module_create`
+and `module_update`, and `cycle_list`, `cycle_create` and `cycle_update`;
+`dependency_add` and `relation_add` record dependencies and relations. They keep the
+rules of `nod module`, `nod cycle`, `nod depends` and `nod relate`: an empty name, an
+unknown slug, a start after the end, a dependency that closes a loop and a relation of
+an item to itself are refused, and a dependency or relation recorded already comes back
+with `added` false.
+
 * Every write tool takes an `actor`, logged with the change as `--as` is, and
   `NOD_ACTOR` in the server's environment is its default: start the server with
-  `NOD_ACTOR=backend` and every write it makes is named
+  `NOD_ACTOR=backend` and every write it makes is named. A module or a cycle keeps no
+  activity, so the actor of its writes is in the operations journal only
 * `work_item_update` takes an `assignee`, as `task set --assignee` does (an empty
   value clears it)
 * Every write lands in the operations journal with its actor, and so does a refused
