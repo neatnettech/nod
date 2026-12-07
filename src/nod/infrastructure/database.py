@@ -8,6 +8,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import DeclarativeBase, sessionmaker, Session
 
 from nod.domain.errors import ValidationError
+from nod.infrastructure import journal
 
 
 class Base(DeclarativeBase):
@@ -47,7 +48,8 @@ def create_session_factory(db: Path):
         cursor.execute("PRAGMA busy_timeout=10000")
         cursor.close()
 
-    migrate(engine)
+    if moved := migrate(engine):
+        journal.append(db, migration={"from": moved[0], "to": moved[1]}, schema=moved[1])
     return sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
 
 
@@ -109,14 +111,15 @@ MIGRATIONS = [
 ]
 
 
-def migrate(engine) -> None:
-    """Apply pending MIGRATIONS. A database with no tables yet is left to create_all."""
+def migrate(engine) -> tuple[int, int] | None:
+    """Apply pending MIGRATIONS; returns the versions (from, to) when there were any. A database with no tables
+    yet is left to create_all."""
     with engine.begin() as conn:
         exists = conn.exec_driver_sql(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'work_items'"
         ).first()
         if not exists:
-            return
+            return None
         version = conn.exec_driver_sql("PRAGMA user_version").scalar()
         for number, step in enumerate(MIGRATIONS[version:], start=version + 1):
             for statement in (step,) if isinstance(step, str) else step:
@@ -128,14 +131,15 @@ def migrate(engine) -> None:
                     if "duplicate column" not in str(exc):
                         raise
             conn.exec_driver_sql(f"PRAGMA user_version = {number}")
+        return (version, len(MIGRATIONS)) if version < len(MIGRATIONS) else None
 
 
 def create_schema(db: Path) -> None:
     from .models import Base as ModelBase
     db.parent.mkdir(parents=True, exist_ok=True)
-    engine = create_session_factory(db).kw["bind"]
+    engine = create_session_factory(db).kw["bind"]  # upgrades an existing database, journaled
     ModelBase.metadata.create_all(engine)
-    migrate(engine)  # stamps a fresh schema as current, upgrades an existing one
+    migrate(engine)  # stamps a fresh schema as current: no journal line, nothing was upgraded
 
 
 def _tables() -> dict[str, set[str]]:
