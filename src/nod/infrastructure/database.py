@@ -1,5 +1,4 @@
 import os
-import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -9,6 +8,7 @@ from sqlalchemy.orm import DeclarativeBase, sessionmaker, Session
 
 from nod.domain.errors import ValidationError
 from nod.infrastructure import journal
+from nod.infrastructure.git import run_git
 
 
 class Base(DeclarativeBase):
@@ -20,10 +20,7 @@ def db_path(cwd: Path | None = None) -> Path:
     if env := os.environ.get("NOD_DB"):
         return Path(env).expanduser().resolve()
     cwd = cwd or Path.cwd()
-    out = subprocess.run(
-        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
-        cwd=cwd, capture_output=True, text=True,
-    )
+    out = run_git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=cwd)  # no git: GitError
     common = Path(out.stdout.strip())
     # ponytail: bare repos and submodules (common dir not named .git) fall back to cwd
     root = common.parent if out.returncode == 0 and common.name == ".git" else cwd

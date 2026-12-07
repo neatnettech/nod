@@ -16,7 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from nod.application.services import Services, is_overdue, missing_placement
 from nod.cli.report import event_detail
 from nod.domain.enums import ModuleStatus, Priority, WorkItemStatus, WorkItemType
-from nod.domain.errors import NodError
+from nod.domain.errors import GitError, NodError
 from nod.infrastructure import journal
 from nod.infrastructure.database import (
     create_schema, create_session_factory, db_path, export_database, import_database,
@@ -1187,11 +1187,17 @@ def log_(
 
 
 def _recorded(path: str, callback):
-    """A command as the journal sees it: its path, and its params as resolved (NOD_ACTOR included)."""
+    """A command as the journal sees it: its path, and its params as resolved (NOD_ACTOR included). A GitError,
+    such as no git on PATH to find the database with, ends it with its message and exit 2, not a traceback."""
     @wraps(callback)  # typer reads the signature through it
     def command(**params):
         _run.update(path=path, params=params)
-        return callback(**params)
+        try:
+            return callback(**params)
+        except GitError as exc:
+            note(result="error", message=str(exc))
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(2)
     return command
 
 

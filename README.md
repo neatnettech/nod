@@ -26,6 +26,11 @@ pipx install git+https://github.com/neatnettech/nod.git
 After a PyPI release, update with `pipx upgrade nod-cli`. For git installs,
 run `pipx reinstall nod-cli` to pick up new commits.
 
+nod needs git on `PATH`: git finds the repository, and `.nod/nod.db` at the root of
+its main checkout, from any worktree or subfolder. Without git every command says so
+and exits 2. With `NOD_DB` naming the database, every command but `init` and `import`,
+which check that they run in a git repository, works without git.
+
 ## Quick start
 
 ```bash
