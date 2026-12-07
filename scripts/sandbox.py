@@ -124,6 +124,9 @@ def main():
     parser.add_argument("--step", type=float, default=3, help="Seconds between scenario moves.")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--seed-only", action="store_true", help="Seed and serve, do not play the scenario.")
+    parser.add_argument("--agent", help='Passed to nod serve: the command behind "Delegate to agent", e.g. "claude -p".')
+    parser.add_argument("--chat", help='Passed to nod serve: the command behind the chat panel, e.g. "claude".')
+    parser.add_argument("--no-agent", action="store_true", help="Passed to nod serve: no chat panel, no delegating.")
     parser.add_argument("--no-serve", action="store_true", help="No server and no browser, for scripts and tests.")
     args = parser.parse_args()
 
@@ -138,7 +141,8 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # a plain kill still stops the server below
     try:
         if not args.no_serve:
-            server = subprocess.Popen([*NOD, "serve", "--port", str(args.port)], cwd=root)
+            agent = (["--agent", args.agent] if args.agent else []) + (["--chat", args.chat] if args.chat else []) + (["--no-agent"] if args.no_agent else [])
+            server = subprocess.Popen([*NOD, "serve", "--port", str(args.port), *agent], cwd=root)
             time.sleep(1.5)
             if server.poll() is not None:
                 raise SystemExit("nod serve did not start (port in use? try --port).")

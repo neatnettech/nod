@@ -100,16 +100,73 @@ On the board each item's ID takes its module's colour and its title ends with it
 cycle's letter (`[A]`, `[B]`, in date order); a legend under the board explains the
 colours and letters shown. `nod board --json` names each item's module and cycle.
 
-`nod serve --port 8765` is optional: a read only dashboard on localhost that reloads
-itself as humans and agents move work. It shows what is in progress right now (with
-branch and plan), every cycle with its progress, and the items of each open cycle by
-status. Each cycle links to its full report at `/cycle/<slug>`; items in no cycle live
-at `/unplanned`. Every item is clickable and opens `/item/<identifier>`: its facts,
-description, epic, children and dependencies. Cycles and the header show the average
-cycle time and, from the status history, the average time actually worked (hold left
-out); in progress cards show when work started, a feed the latest moves, and an item
-page its full history with the time per stage. The current cycle is the active one, else the one whose dates include
-today; `nod serve <slug>` picks it by hand.
+`nod serve` is optional: a dashboard on localhost that reloads itself as
+humans and agents move work. It listens on port 8765, or on a free port when 8765 is
+taken (say by another project); `--port` pins one. A bar on top of every page links home, to the open
+cycles and to the items in no cycle, and finds any item by id or title (`/`).
+
+* `/` shows what is in progress right now, every cycle with its progress and average
+  cycle time, the items of the current cycle by status, and the latest recorded moves,
+  folded (a folded section stays open once you open it)
+* `/cycle/<slug>` opens with the cycle in figures: the share done, a bar of every
+  status with a line where today falls in the cycle's dates, and the same bar for each
+  module (the printed report shows these too). Under them come the cycle's status,
+  dates and description, a filter (every word typed must be on the card; the legend
+  chips filter by module) and a kanban board, one column per status with count and
+  estimated hours; `/unplanned` is the same for items in no cycle
+* `/item/<identifier>` shows one item: its status and the moves allowed from it on top,
+  then tabs for the facts and description, the epic's children and the dependencies,
+  the status history with the time each finished stage took, and the agent. The
+  address names the tab (`/item/NOD-7#history`), so a tab can be linked
+
+The pages also act. Drag a card to another column (columns it may not move to dim
+while you drag), move the focused card with Shift+Arrow, or use the move buttons on an
+item; the same status rules as the CLI apply and a refused move says why. Edit an
+item's title, priority, due date, estimate, module, cycle and description in a dialog
+(`E` opens it), create items (`N`, or `+` on a board column to start one there), and
+change a cycle's status and dates. The interface is plain files,
+`src/nod/cli/static/app.css` and `app.js`, served as they are: no build step and no
+dependencies.
+
+**Agent, on by default.** When Claude Code (`claude`) is installed, `nod serve` turns on
+two things, and `nod serve --no-agent` turns both off:
+
+* a chat panel on every page (`C` opens it), a proxy to the Claude Code CLI. Each
+  message runs the command once in the folder the server runs in; nod adds `-p`, the
+  message, `--output-format stream-json` and the session flags (`--session-id` first,
+  `--resume` after), so follow ups continue one conversation. The panel shows the
+  answers and the tools the agent ran, the board moves as the agent changes things,
+  and the item you are looking at is passed along as context. The transcript lives in
+  the server's memory: it survives moving between pages, not a restart
+* a "Delegate to agent" button in every item's Agent tab. It moves the item to
+  `in_progress` and starts the command with the item (title, description, plan, how to
+  report back through nod) as its last argument. Its output is kept in `.nod/agents/`
+  (ignored by git) and shown live in that tab. While it runs, the item's card, line and
+  status wear a moving dashed border: in progress is a status, this says an agent is at it
+  right now. The agent keeps running if the server stops
+
+The default command is `claude --allowedTools "Bash(nod:*)"`: the agent may read the
+repository and run nod commands, so it can answer questions and move, create and edit
+work items, but it cannot edit files or run anything else. To let it do real work, give
+your own command with the permissions you want, for chat and for delegating separately:
+
+```bash
+nod serve --chat "claude --permission-mode acceptEdits" --agent "claude --permission-mode acceptEdits -p"
+```
+
+Nothing can ask you for a tool permission in the page, so what the agent may do is
+exactly what the flags in the command, and your own Claude Code settings, allow.
+
+Safety: the server listens on 127.0.0.1 only, refuses requests addressed to any other
+host name, and accepts writes only with a token that is new on every start and present
+only in the pages it serves. With `--no-agent` it cannot start any process. Otherwise a
+page of this server can make the agent do whatever its command allows, which is why
+writes need the token; and anyone who can edit an item's text shapes the prompt a
+delegated agent receives, so give that command only the permissions you would give
+that text.
+
+The current cycle is the active one, else the one whose dates include today;
+`nod serve <slug>` picks it by hand.
 
 The dependency graph renders as a tree of prerequisite arrows with status
 glyphs and branch names:
