@@ -75,6 +75,6 @@ def test_a_database_from_before_started_at_gains_the_column(tmp_path):
     create_session_factory(db)
 
     con = sqlite3.connect(db)
-    assert con.execute("PRAGMA user_version").fetchone()[0] == len(MIGRATIONS) == 6
+    assert con.execute("PRAGMA user_version").fetchone()[0] == len(MIGRATIONS)
     assert "started_at" in {row[1] for row in con.execute("PRAGMA table_info(work_items)")}
     con.close()

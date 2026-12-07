@@ -78,6 +78,7 @@ class WorkItem:
     completed_at: datetime | None = None
     plan_path: str | None = None
     memory_path: str | None = None
+    spec_ref: str | None = None  # the requirement it implements, such as KIOSK-4; unique in the project
 
 
 @dataclass

@@ -59,3 +59,16 @@ class RelationType(StrEnum):
     BLOCKS = "blocks"
     RELATED_TO = "related_to"
     DUPLICATES = "duplicates"
+
+
+class RunStatus(StrEnum):
+    """Where an agent session working an item is. Any status may follow any other."""
+    RUNNING = "running"
+    IDLE = "idle"
+    DONE = "done"
+    FAILED = "failed"
+    STOPPED = "stopped"
+
+
+# A run in one of these has ended and carries ended_at; moving it on to running or idle clears it.
+RUN_ENDED = frozenset({RunStatus.DONE, RunStatus.FAILED, RunStatus.STOPPED})

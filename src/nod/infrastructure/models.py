@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .database import Base
@@ -24,6 +24,9 @@ class ProjectModel(Base):
 
 class MemberModel(Base):
     __tablename__ = "members"
+    # a named index, not a UNIQUE constraint: migration 7 can add an index to an existing table, so fresh and
+    # migrated databases end up with the same schema
+    __table_args__ = (Index("uq_members_project_name", "project_id", "name", unique=True),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), nullable=False)
@@ -59,7 +62,11 @@ class CycleModel(Base):
 
 class WorkItemModel(Base):
     __tablename__ = "work_items"
-    __table_args__ = (UniqueConstraint("project_id", "sequence_id"), UniqueConstraint("project_id", "identifier"),)
+    __table_args__ = (
+        UniqueConstraint("project_id", "sequence_id"), UniqueConstraint("project_id", "identifier"),
+        # NULLs are distinct in a SQLite unique index: any number of items carry no spec ref
+        Index("uq_work_items_spec_ref", "project_id", "spec_ref", unique=True),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), nullable=False)
@@ -81,6 +88,7 @@ class WorkItemModel(Base):
     due_date: Mapped[str | None] = mapped_column(String(10))      # YYYY-MM-DD, like cycle dates
     plan_path: Mapped[str | None] = mapped_column(Text)           # where an agent's plan for it lives
     memory_path: Mapped[str | None] = mapped_column(Text)         # where an agent's memory of it lives
+    spec_ref: Mapped[str | None] = mapped_column(String(100))     # the requirement it implements, such as KIOSK-4
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))    # first move to in progress
@@ -134,6 +142,22 @@ class ActivityModel(Base):
     event_type: Mapped[str] = mapped_column(String(64), nullable=False)
     payload: Mapped[str] = mapped_column(Text, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class AgentRunModel(Base):
+    """One agent session working an item, in a role such as backend, test, review or lead."""
+    __tablename__ = "agent_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), nullable=False)
+    work_item_id: Mapped[str] = mapped_column(ForeignKey("work_items.id", ondelete="CASCADE"), nullable=False)
+    role: Mapped[str] = mapped_column(String(64), nullable=False)
+    session_id: Mapped[str] = mapped_column(String(200), unique=True, nullable=False)  # the Claude Code session id
+    name: Mapped[str | None] = mapped_column(String(200))  # the session name, such as "OSS-412 backend"
+    status: Mapped[str] = mapped_column(String(32), default="running", nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, nullable=False)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    summary: Mapped[str | None] = mapped_column(Text)
 
 
 class GitRepositoryModel(Base):
