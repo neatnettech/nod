@@ -14,6 +14,7 @@ from rich.text import Text
 from sqlalchemy.exc import SQLAlchemyError
 
 from nod.application.services import Services, is_overdue, missing_placement
+from nod.cli.report import event_detail
 from nod.domain.enums import ModuleStatus, Priority, WorkItemStatus, WorkItemType
 from nod.domain.errors import NodError
 from nod.infrastructure import journal
@@ -192,8 +193,8 @@ def serve(
     open_: bool = typer.Option(False, "--open", help="Open the page in the browser."),
     agent: str = typer.Option(
         None, "--agent",
-        help="Command that works on an item delegated from the page. It runs in this folder with the item "
-             "as its last argument. Default: Claude Code, allowed to run nod commands and read.",
+        help="Command for a one shot agent started from an item page. It runs in this folder with the item "
+             "as its last argument. Default: none.",
     ),
     chat: str = typer.Option(
         None, "--chat",
@@ -201,17 +202,27 @@ def serve(
              "nod adds -p, your message, stream-json output and the session flags. "
              "Default: Claude Code, allowed to run nod commands and read.",
     ),
-    no_agent: bool = typer.Option(False, "--no-agent", help="No chat panel and no delegating: the server starts no process."),
+    no_agent: bool = typer.Option(
+        False, "--no-agent", help="No chat panel, no one shot agent, no live run status, no message to a run: the server "
+                                  "starts no process.",
+    ),
+    spec_dir: Path = typer.Option(
+        None, "--spec-dir", help="The spec tree item pages link to and cycle pages take their release from. "
+                                 "Default: docs/spec at the root of the repository.",
+    ),
+    actor: str = as_option("owner"),
 ):
-    """Serve a live dashboard on localhost: in progress now, cycles, a kanban per cycle, item pages
-    you can edit, and with --agent a button that hands an item to an agent."""
+    """Serve a live dashboard on localhost: in progress now, the owner's inbox, cycles with their release, a kanban per
+    cycle, and item pages you can edit, with their timeline, their agent runs and Hand to team."""
     from nod.cli.live import agent_commands, make_server
     session, _ = require_project()
     session.close()
-    agent, chat = agent_commands(agent, chat, off=no_agent)
+    agent, chat, claude = agent_commands(agent, chat, off=no_agent)
+    spec_dir = spec_dir or (GitService(Path.cwd()).top_level() or Path.cwd()) / "docs" / "spec"
     def bind(p):
         return make_server(
             create_session_factory(db_path()), p, cycle, agent=agent, log_dir=db_path().parent / "agents", chat=chat,
+            claude=claude, actor=actor, spec_dir=spec_dir,
         )
 
     try:
@@ -222,9 +233,11 @@ def serve(
         server = bind(0)  # 8765 taken, maybe by another project: let the OS pick
     url = f"http://127.0.0.1:{server.server_port}/"
     console.print("Serving", url, "(Ctrl C to stop)", style="green")
-    if chat or agent:
+    console.print("Pages write as", actor or "nobody", "· spec tree:", spec_dir if spec_dir.is_dir() else f"none at {spec_dir}")
+    if chat or agent or claude:
         console.print("Agent chat:", chat or "off")
-        console.print("Agent delegate:", agent or "off")
+        console.print("One shot agent:", agent or "off")
+        console.print("Agent runs:", f"{claude} (live status, resume)" if claude else "off")
         console.print("Pages of this server can start these commands. Turn that off with --no-agent.")
     else:
         console.print("Agent: off" + ("" if no_agent else " (claude not found on PATH)"))
@@ -778,15 +791,6 @@ def task_label(
         session.close()
 
 
-def _detail(payload: dict) -> str:
-    """One activity payload as a table cell: its values, then from → to for a change (a run's session first)."""
-    rest = ", ".join(str(v) for k, v in payload.items() if k not in ("from", "to") and v is not None)
-    if "to" not in payload:
-        return rest
-    change = " → ".join("" if v is None else str(v) for v in (payload.get("from"), payload["to"]))
-    return f"{rest}: {change}" if rest else change
-
-
 @task_app.command("show")
 def task_show(identifier: str = typer.Argument(...), as_json: bool = typer.Option(False, "--json")):
     session, project = require_project()
@@ -842,7 +846,7 @@ def task_show(identifier: str = typer.Argument(...), as_json: bool = typer.Optio
         if activity:
             table = Table("At (UTC)", "Actor", "Event", "Detail", title="Activity")
             for e in activity:
-                table.add_row(e["at"].strftime("%Y-%m-%d %H:%M:%S"), e["actor"] or "", e["event"], _detail(e["payload"]))
+                table.add_row(e["at"].strftime("%Y-%m-%d %H:%M:%S"), e["actor"] or "", e["event"], event_detail(e["payload"]))
             console.print(table)
     finally:
         session.close()

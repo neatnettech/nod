@@ -101,9 +101,10 @@ def cycle_form(cycle) -> str:
     )
 
 
-def nav_bar(project, cycles, modules, here: str = "", pin=None) -> str:
-    """The bar on top of every live page: home, the open cycles, search, a new item and the live badge.
-    here: the path whose link is marked; pin: the cycle a new item goes to, else the form offers a choice."""
+def nav_bar(project, cycles, modules, here: str = "", pin=None, inbox: int = 0) -> str:
+    """The bar on top of every live page: home, the inbox, the open cycles, search, a new item and the live badge.
+    here: the path whose link is marked; pin: the cycle a new item goes to, else the form offers a choice; inbox:
+    how many items wait on the owner."""
     open_ = sorted(
         (c for c in cycles if c.status in (CycleStatus.ACTIVE, CycleStatus.UPCOMING)),
         key=lambda c: (c.start_date or "9999-99-99", c.name),
@@ -116,6 +117,7 @@ def nav_bar(project, cycles, modules, here: str = "", pin=None) -> str:
     return (
         '<nav id="nav" aria-label="Pages">'
         + link("/", project.identifier, ' class="home"')
+        + link("/inbox", f"Inbox {inbox}" if inbox else "Inbox", ' class="inbox waiting"' if inbox else ' class="inbox"')
         + f'<span class="links">{links}</span>'
         + '<label class="find"><input type="search" id="find" list="find-items" placeholder="Find item" '
         'aria-label="Find an item by id or title" autocomplete="off"><kbd>/</kbd></label><datalist id="find-items"></datalist>'
@@ -167,22 +169,73 @@ def item_bar(item, modules, cycles, working: bool = False) -> str:
     )
 
 
-def agent_panel(item, can_delegate: bool, agent: dict | None) -> str:
-    """The Agent tab: hand the item to an agent, and what the agent says.
-    agent: {"running": bool, "log": str, "name": str} for the latest run on this item, if any."""
+def reply_form(item) -> str:
+    """The owner's reply on an item: a comment, and the `from-owner` label the lead routes at its next tick."""
+    return (
+        f'<form class="reply" data-action="reply" data-id="{escape(item.identifier)}"><div class="fields">'
+        + _field("Reply", '<textarea name="message" rows="2" required placeholder="Goes on the item as your comment, '
+                 'labelled from-owner, for the lead to route at its next tick; on an item waiting on you, as your answer, '
+                 'A (owner)."></textarea>', wide=True)
+        + '</div><div class="form-foot"><button class="primary">Reply</button></div></form>'
+    )
+
+
+def command(text: str) -> str:
+    """A shell command to paste in a terminal, copied with one click."""
+    return f'<div class="cmd"><code>{escape(text)}</code><button type="button" data-copy="{escape(text)}">Copy</button></div>'
+
+
+def _run(item, run: dict, can_resume: bool) -> str:
+    """One agent run: who, its live state and nod's, its summary; then the way to talk to it: attach to a live one
+    (busy, idle or waiting), send a message to one that has ended."""
+    name = run["name"] or run["role"]
+    started = run["started_at"].strftime("%Y-%m-%d %H:%M UTC")
+    ended = f' · ended {run["ended_at"].strftime("%Y-%m-%d %H:%M UTC")}' if run["ended_at"] else ""
+    head = (
+        f'<div class="run-head"><b>{escape(name)}</b><span class="badge">{escape(run["role"])}</span>'
+        f'<span class="badge live{" alive" if run["alive"] else ""}">{escape(run["state"])}</span>'
+        f'<small>nod: {escape(run["status"])} · session {escape(run["session"])} · started {started}{ended}</small></div>'
+    )
+    summary = f'<p class="prose">{escape(run["summary"])}</p>' if run["summary"] else ""
+    if run["alive"]:
+        talk = command(run["attach"])
+    elif can_resume:
+        talk = (
+            f'<form data-action="resume" data-id="{escape(item.identifier)}">'
+            f'<input type="hidden" name="session" value="{escape(run["session"])}"><div class="fields">'
+            + _field(f"Message to {escape(name)}", '<textarea name="message" rows="2" required placeholder="Resumes this '
+                     'agent with your message, logged on the item."></textarea>', wide=True)
+            + '</div><div class="form-foot"><button class="primary">Send</button></div></form>'
+        )
+    else:
+        talk = ""
+    return f'<div class="run">{head}{summary}{talk}</div>'
+
+
+def team_panel(item, runs, assignee: str | None, can_resume: bool, can_delegate: bool = False, agent: dict | None = None) -> str:
+    """The Team tab: who has the item, every agent run on it, and Hand to team.
+    runs: the item's runs with their live state (nod.cli.live.run_view); can_resume: a message can resume a run;
+    can_delegate and agent: the one shot agent `nod serve --agent` starts, and the latest log of one."""
     ident = escape(item.identifier)
+    who = f"<b>{escape(assignee)}</b> has it" if assignee else "Nobody is assigned"
+    out = (
+        f'<div class="panel"><div class="head">Runs<small>{who} · {len(runs)} run{"" if len(runs) == 1 else "s"}</small></div>'
+        f'<div class="body">{"".join(_run(item, r, can_resume) for r in runs) or "<p class=empty>No agent has worked on this item yet</p>"}'
+        "</div></div>"
+        '<div class="panel"><div class="head">Hand to team<small>labels the item from-owner: the lead picks it up at its '
+        f'next tick; the status stays</small></div><div class="body"><form data-action="hand" data-id="{ident}"><div class="fields">'
+        + _field("Note for the team", '<textarea name="note" rows="2" placeholder="Optional. Goes on the item as your comment."></textarea>', wide=True)
+        + '</div><div class="form-foot"><button class="primary">Hand to team</button></div></form></div></div>'
+    )
     running = bool(agent and agent["running"])
-    out = ""
     if can_delegate and not running:
-        out = (
-            f'<div class="panel"><div class="head">Delegate</div><div class="body">'
+        out += (
+            f'<div class="panel"><div class="head">One shot agent<small>nod serve --agent</small></div><div class="body">'
             f'<form data-action="delegate" data-id="{ident}"><div class="fields">'
             + _field("Extra instructions for the agent",
                      '<textarea name="note" rows="2" placeholder="Optional. The item itself is always sent."></textarea>', wide=True)
-            + '</div><div class="form-foot"><button class="primary">Delegate to agent</button></div></form></div></div>'
+            + '</div><div class="form-foot"><button>Start an agent</button></div></form></div></div>'
         )
-    elif running:
-        out = '<p class="empty">An agent is working on this item</p>'
     if agent:
         out += (
             f'<div class="panel"><div class="head">Agent log<small>{"running" if running else "finished"} · '

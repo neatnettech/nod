@@ -9,11 +9,15 @@ class GitService:
         self.root = root
 
     def is_repository(self) -> bool:
+        return self.top_level() is not None
+
+    def top_level(self) -> Path | None:
+        """The root of the checkout this folder is in; None outside a repository."""
         result = subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
             cwd=self.root, capture_output=True, text=True
         )
-        return result.returncode == 0
+        return Path(result.stdout.strip()) if result.returncode == 0 else None
 
     def current_branch(self) -> str:
         result = subprocess.run(

@@ -1,5 +1,5 @@
 // Browser side of `nod serve`: live refresh, actions (POST /api), modal dialogs, tabs, find, our
-// select component, the board filter, kanban drag and drop and keyboard moves, the chat panel.
+// select component, the board filter, kanban drag and drop and keyboard moves, copy buttons, the chat panel.
 // No build step and no dependencies: this file is served as is.
 "use strict";
 
@@ -83,7 +83,10 @@ async function act(body) {
   } catch { say("Server not reachable"); return null; }
 }
 
-const DONE_TEXT = {create: out => `Created ${out.identifier}`, update: () => "Saved", cycle: () => "Cycle saved", delegate: () => "Handed to the agent"};
+const DONE_TEXT = {
+  create: out => `Created ${out.identifier}`, update: () => "Saved", cycle: () => "Cycle saved", delegate: () => "Agent started",
+  reply: () => "Reply sent: the lead routes it", hand: () => "Handed to the team", resume: () => "Sent: the agent resumes",
+};
 
 document.addEventListener("input", e => e.target.closest?.("form[data-action]")?.setAttribute("data-dirty", ""));
 document.addEventListener("submit", async e => {
@@ -104,6 +107,14 @@ document.addEventListener("submit", async e => {
 document.addEventListener("click", async e => {
   const move = e.target.closest?.("button[data-move]");
   if (move && await act({action: "update", identifier: move.dataset.id, status: move.dataset.move})) await tick(true);
+});
+
+// ---------- copy: a command to paste in a terminal, such as claude attach ----------
+document.addEventListener("click", async e => {
+  const button = e.target.closest?.("[data-copy]");
+  if (!button) return;
+  try { await navigator.clipboard.writeText(button.dataset.copy); say("Copied", "ok"); }
+  catch { say("Copy failed: select the command and copy it"); }
 });
 
 // ---------- modal dialogs ----------

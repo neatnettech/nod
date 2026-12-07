@@ -84,7 +84,8 @@ nod init
   member (a database from before this rule had its duplicates merged into the oldest when it
   upgraded). `NOD_ACTOR` in the environment is the default for `--as` wherever it exists, so an
   agent started with `NOD_ACTOR=backend` is named on every write without remembering `--as`; an
-  `--as` given still wins. Without either the change has no actor (`spec sync` acts as `spec`)
+  `--as` given still wins. Without either the change has no actor (`spec sync` acts as `spec`, and the
+  `nod serve` pages write as `owner`)
 * **Spec refs** tie an item to the requirement it implements: `--spec KIOSK-4` on `task add`
   and `task set` (an empty value clears it). A ref belongs to at most one item of the project,
   so setting one that another item carries is refused. `nod task list --spec KIOSK-4` finds
@@ -284,8 +285,11 @@ nightly export plus the journal account for everything since the last backup.
   its own `.gitignore`: the journal belongs to this machine, not to the repository
 * The journal never breaks a command: when it cannot be written (a full disk, a read only folder) the
   command runs as ever, unlogged
-* Writes made through `nod-mcp` or the `nod serve` pages are not commands and are not in it; a migration
-  they run is
+* Writes made through `nod-mcp` are not commands and are not in it; a migration they run is
+* Every write a `nod serve` page makes is in it, refused and failed ones too, under the actor the pages write as.
+  Its `command` is `nod serve`, the action, its target and the fields the page sent, for example
+  `["nod", "serve", "reply", "NOD-3", "--message", "Yes"]`, and its `exit` is null: no process ended. The chat
+  panel's turns write nothing to nod and are not in it
 
 A line, wrapped here:
 
@@ -341,8 +345,9 @@ colours and letters shown. `nod board --json` names each item's module and cycle
 
 `nod serve` is optional: a dashboard on localhost that reloads itself as
 humans and agents move work. It listens on port 8765, or on a free port when 8765 is
-taken (say by another project); `--port` pins one. A bar on top of every page links home, to the open
-cycles and to the items in no cycle, and finds any item by id or title (`/`).
+taken (say by another project); `--port` pins one. A bar on top of every page links home, to the inbox
+(with the count of items waiting on the owner), to the open cycles and to the items in no cycle, and finds
+any item by id or title (`/`).
 
 * `/` shows what is in progress right now, every cycle with its progress and average
   cycle time, the items of the current cycle by status, and the latest recorded moves,
@@ -352,23 +357,48 @@ cycles and to the items in no cycle, and finds any item by id or title (`/`).
   module (the printed report shows these too). Under them come the cycle's status,
   dates and description, a filter (every word typed must be on the card; the legend
   chips filter by module) and a kanban board, one column per status with count and
-  estimated hours; `/unplanned` is the same for items in no cycle
+  estimated hours; `/unplanned` is the same for items in no cycle. When the spec tree has
+  a release of the cycle's slug, a folded Release scope sits above the filter: the goals
+  the release names, with their titles, and every requirement whose release it is, with
+  its spec status and the item that carries it
 * `/item/<identifier>` shows one item: its status and the moves allowed from it on top,
-  then tabs for the facts and description, the epic's children and the dependencies,
-  the status history with the time each finished stage took, and the agent. The
-  address names the tab (`/item/NOD-7#history`), so a tab can be linked
+  then tabs. The address names the tab (`/item/NOD-7#history`), so a tab can be linked:
+  * Overview: the facts, the assignee, the labels and the spec ref with its file, and the description
+  * Timeline: the item's activity, oldest first, each line under its actor's badge (owner, lead, spec,
+    a role or a module name); comments are logged with the write that makes them, so they come in
+    with the rest. A reply box closes it: your words go on the item as your comment and the item gets
+    the `from-owner` label, which the lead routes at its next tick. On an item labelled `waiting-owner`
+    the comment starts with `A (owner): `, the answer the lead looks for after the last question
+  * Related: the epic's children and the dependencies
+  * History: the status moves with the time each finished stage took
+  * Team: who has the item and every agent run on it (see Agent runs above), each with its live status
+    and the way to talk to it, then Hand to team
+  * Spec, when the item has a spec ref the spec tree defines: its requirement (status, release, depends,
+    Done when) or its capability, and the prose of the capability file
+* `/inbox` lists every item labelled `waiting-owner`, each with its latest `Q (owner):` comment and a
+  reply box, whose reply goes on the item as the answer, `A (owner): `
 
 The pages also act. Drag a card to another column (columns it may not move to dim
 while you drag), move the focused card with Shift+Arrow, or use the move buttons on an
 item; the same status rules as the CLI apply and a refused move says why. Edit an
 item's title, priority, due date, estimate, module, cycle and description in a dialog
 (`E` opens it), create items (`N`, or `+` on a board column to start one there), and
-change a cycle's status and dates. The interface is plain files,
+change a cycle's status and dates. Every write goes through the same services as the CLI,
+as the actor `owner` (`nod serve --as lead` names another; `NOD_ACTOR` works as for any
+command), and lands in the journal. The interface is plain files,
 `src/nod/cli/static/app.css` and `app.js`, served as they are: no build step and no
 dependencies.
 
+**Hand to team.** The Team tab's Hand to team labels the item `from-owner`, with an
+optional note that goes on the item as your comment, so the lead picks it up at its next
+tick. It never changes the item's status: only the lead does.
+
+**The spec tree.** Item pages link their spec ref to its section and cycle pages show
+their release from `docs/spec` at the root of the repository; `--spec-dir` names another.
+Without that folder the pages simply show no spec. See Spec above for its files.
+
 **Agent, on by default.** When Claude Code (`claude`) is installed, `nod serve` turns on
-two things, and `nod serve --no-agent` turns both off:
+the chat panel and the agent runs, and `nod serve --no-agent` turns both off:
 
 * a chat panel on every page (`C` opens it), a proxy to the Claude Code CLI. Each
   message runs the command once in the folder the server runs in; nod adds `-p`, the
@@ -377,21 +407,33 @@ two things, and `nod serve --no-agent` turns both off:
   answers and the tools the agent ran, the board moves as the agent changes things,
   and the item you are looking at is passed along as context. The transcript lives in
   the server's memory: it survives moving between pages, not a restart
-* a "Delegate to agent" button in every item's Agent tab. It moves the item to
-  `in_progress` and starts the command with the item (title, description, plan, how to
-  report back through nod) as its last argument. Its output is kept in `.nod/agents/`
-  (ignored by git) and shown live in that tab. While it runs, the item's card, line and
-  status wear a moving dashed border: in progress is a status, this says an agent is at it
-  right now. The agent keeps running if the server stops
+* the agent runs in each item's Team tab, with the status `claude agents --json --all`
+  gives each session: busy, idle, waiting (and on what), or ended when Claude Code no
+  longer lists it. A live run, busy, idle or waiting, offers its `claude attach` command,
+  copied with one click: a message would start a copy of a live session. Only an ended
+  run offers a message box: the message resumes the session in the background,
+  `claude --bg --resume <session> "<message>"`, in the folder it ran in and with
+  `NOD_ACTOR` set to its role; the line `Sent to <name>: <message>` goes on the item as
+  yours, and the run is reopened. Without Claude Code the runs show nod's own run status
+  and offer no message box
 
-The default command is `claude --allowedTools "Bash(nod:*)"`: the agent may read the
+The chat command defaults to `claude --allowedTools "Bash(nod:*)"`: the agent may read the
 repository and run nod commands, so it can answer questions and move, create and edit
 work items, but it cannot edit files or run anything else. To let it do real work, give
-your own command with the permissions you want, for chat and for delegating separately:
+your own command with the permissions you want:
 
 ```bash
-nod serve --chat "claude --permission-mode acceptEdits" --agent "claude --permission-mode acceptEdits -p"
+nod serve --chat "claude --permission-mode acceptEdits"
 ```
+
+`--agent "<command>"` adds a one shot agent to the Team tab: it starts the command with
+the item (title, description, plan, and how to report back on the item without touching
+its status) as its last argument, and never moves the item's status itself. Its output is
+kept in `.nod/agents/` (ignored by git) and shown live in that tab, and while it runs the
+item's card, line and status wear a moving dashed border: the status says where the work
+stands, this says an agent is at it right now. The agent keeps running if the server
+stops. Hand to team replaced it as the way to give the team an item, so it is off unless
+given.
 
 Nothing can ask you for a tool permission in the page, so what the agent may do is
 exactly what the flags in the command, and your own Claude Code settings, allow.
@@ -399,10 +441,10 @@ exactly what the flags in the command, and your own Claude Code settings, allow.
 Safety: the server listens on 127.0.0.1 only, refuses requests addressed to any other
 host name, and accepts writes only with a token that is new on every start and present
 only in the pages it serves. With `--no-agent` it cannot start any process. Otherwise a
-page of this server can make the agent do whatever its command allows, which is why
-writes need the token; and anyone who can edit an item's text shapes the prompt a
-delegated agent receives, so give that command only the permissions you would give
-that text.
+page of this server can make the agent do whatever its command allows, and can resume a
+run's session with a message, which is why writes need the token; and anyone who can edit
+an item's text shapes the prompt a one shot agent receives, so give that command only the
+permissions you would give that text.
 
 The current cycle is the active one, else the one whose dates include today;
 `nod serve <slug>` picks it by hand.
@@ -425,8 +467,8 @@ Every view accepts `--json` for scripting and agents.
 project info, the board, the timeline, and the dependency graph. Work item
 create/update take a `parent` epic (an empty value detaches), list filters by it,
 and get returns the item's `children`. Point your
-MCP client at `nod-mcp` from inside the repository. Writes made through MCP or the
-`nod serve` pages are logged without an actor; `--as` on the CLI names one.
+MCP client at `nod-mcp` from inside the repository. Writes made through MCP are logged
+without an actor; `--as` on the CLI names one, and the `nod serve` pages write as `owner`.
 
 ## Development
 

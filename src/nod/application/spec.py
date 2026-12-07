@@ -77,6 +77,8 @@ class Release:
     status: str
     start: str | None
     end: str | None
+    goals: list[str] = field(default_factory=list)  # goal ids
+    file: str = ""  # as the Spec line names files: relative to the repository the spec lives in
 
 
 @dataclass
@@ -91,6 +93,7 @@ class Spec:
     areas: list[Area] = field(default_factory=list)
     releases: list[Release] = field(default_factory=list)
     capabilities: list[Capability] = field(default_factory=list)
+    goals: dict[str, str] = field(default_factory=dict)  # goal id -> title
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -104,6 +107,15 @@ def front_block(text: str) -> dict | None:
         if lines[end].strip() == "+++":
             return tomllib.loads("\n".join(lines[1:end]))
     raise ValueError("the front block has no closing +++ line")
+
+
+def prose(text: str) -> str:
+    """The markdown under a file's front block, the part written for people; the whole text when it has no block."""
+    lines = text.splitlines()
+    if lines and lines[0].strip() == "+++":
+        end = next((i for i in range(1, len(lines)) if lines[i].strip() == "+++"), len(lines) - 1)
+        lines = lines[end + 1:]
+    return "\n".join(lines).strip()
 
 
 def load(directory: Path, strict: bool = False) -> Spec:
@@ -176,10 +188,12 @@ def load(directory: Path, strict: bool = False) -> Spec:
         else:
             ids[id_] = where
 
-    def goals_known(entry: dict, where: str) -> None:
-        for goal in texts(entry, "goal", where):
-            if goal not in goals:
+    def goals_known(entry: dict, where: str) -> list[str]:
+        named = texts(entry, "goal", where)
+        for goal in named:
+            if goal not in spec.goals:
                 error(where, f"unknown goal {goal}")
+        return named
 
     def block(name: str) -> dict:
         path = directory / name
@@ -203,13 +217,12 @@ def load(directory: Path, strict: bool = False) -> Spec:
         elif slug and name:
             spec.areas.append(Area(slug, name, text(entry, "summary", f"{where}: area {n}", required=False) or ""))
 
-    goals: set[str] = set()
     where = (directory / "vision.md").relative_to(root).as_posix()
     for n, entry in enumerate(tables(block("vision.md"), "goal", where), 1):
-        goal, _ = text(entry, "id", f"{where}: goal {n}"), text(entry, "title", f"{where}: goal {n}")
+        goal, title = text(entry, "id", f"{where}: goal {n}"), text(entry, "title", f"{where}: goal {n}")
         if goal:
             claim(goal, where)
-            goals.add(goal)
+            spec.goals[goal] = title or ""
 
     for path in sorted((directory / "releases").glob("*.md")):
         where = path.relative_to(root).as_posix()
@@ -221,13 +234,13 @@ def load(directory: Path, strict: bool = False) -> Spec:
         keys(data, "release", where)
         slug, name, state = text(data, "slug", where), text(data, "name", where), status(data, where, RELEASE_STATUSES)
         start, end = day(data, "start", where), day(data, "end", where)
-        goals_known(data, where)
+        goals = goals_known(data, where)
         if slug and slug != path.stem:
             error(where, f"slug {slug} does not match the file name {path.stem}")
         elif start and end and start > end:
             error(where, f"start {start} is after end {end}")
         elif slug and name and state:
-            spec.releases.append(Release(slug, name, state, start, end))
+            spec.releases.append(Release(slug, name, state, start, end, goals, where))
 
     areas, releases = {a.slug for a in spec.areas}, {r.slug for r in spec.releases}
     folders = sorted(p for p in directory.iterdir() if p.is_dir() and p.name != "releases" and not p.name.startswith("."))

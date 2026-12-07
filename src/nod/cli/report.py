@@ -4,7 +4,7 @@ from html import escape
 from urllib.parse import quote
 
 from nod.application.services import is_overdue, stage_seconds, today
-from nod.cli.live_ui import LIVE_SCRIPT, agent_panel, cycle_form, item_bar, nav_bar, tabs
+from nod.cli.live_ui import LIVE_SCRIPT, cycle_form, item_bar, nav_bar, reply_form, tabs, team_panel
 from nod.domain.enums import INITIAL_STATUSES, Priority, WorkItemStatus
 
 PRIORITY_ORDER = list(Priority)
@@ -268,6 +268,15 @@ def _cycle_time(items, worked=None) -> str:
     return text + (f", worked {_span(average)}" if average >= 60 else "")
 
 
+def event_detail(payload: dict) -> str:
+    """One activity payload in words: its values, then from → to for a change (a run's session first)."""
+    rest = ", ".join(str(v) for k, v in payload.items() if k not in ("from", "to") and v is not None)
+    if "to" not in payload:
+        return rest
+    change = " → ".join("" if v is None else str(v) for v in (payload.get("from"), payload["to"]))
+    return f"{rest}: {change}" if rest else change
+
+
 def _move_text(change) -> str:
     return f"{change.from_status or 'new'} → {change.to_status}".replace("_", " ")
 
@@ -392,11 +401,68 @@ def _columns(items, running=()) -> str:
     return f'<div class="cols" style="--n:{len(cols)}">{"".join(cols)}</div>'
 
 
+# the actors the team protocol names get a badge of their own; every role and module name shares one
+ACTOR_BADGES = {"owner": "a-owner", "lead": "a-lead", "spec": "a-spec"}
+
+
+def _actor(name: str | None) -> str:
+    if not name:
+        return '<span class="actor a-none">no actor</span>'
+    return f'<span class="actor {ACTOR_BADGES.get(name, "a-agent")}">{escape(name)}</span>'
+
+
+def _said(at, actor, body: str) -> str:
+    """One line someone wrote: when, who, and the words."""
+    return f'<div class="event said"><span class="at">{_when(at)}</span>{_actor(actor)}<div class="prose">{escape(body)}</div></div>'
+
+
+def _timeline(activity) -> str:
+    """Everything logged on an item, oldest first, each line with its actor. A comment is logged with the write that
+    makes it, so the comments come in with the rest and show as what was said."""
+    rows = [
+        _said(e["at"], e["actor"], e["payload"].get("body", "")) if e["event"] == "comment" else
+        f'<div class="event"><span class="at">{_when(e["at"])}</span>{_actor(e["actor"])}'
+        f'<span><b>{escape(e["event"].replace("_", " "))}</b> {escape(event_detail(e["payload"]).strip())}</span></div>'
+        for e in activity
+    ]
+    return "".join(rows) or '<p class="empty">Nothing logged yet</p>'
+
+
+def _spec_panel(spec: dict) -> str:
+    """The spec section an item implements: its requirement (or capability) from the front block, then the file's prose.
+    spec: {"capability", "requirement" (None for a capability), "prose", "items" (spec id to item identifier)}."""
+    cap, req = spec["capability"], spec["requirement"]
+
+    def ref(spec_id: str) -> str:
+        found = spec["items"].get(spec_id)
+        return f'<a href="/item/{quote(found, safe="")}">{escape(spec_id)}</a>' if found else escape(spec_id)
+
+    facts = [("Capability", f"{escape(cap.id)} {escape(cap.title)}"), ("Capability status", escape(cap.status)), ("File", escape(cap.file))]
+    if req:
+        facts += [("Requirement", f"{escape(req.id)} {escape(req.title)}"), ("Status", escape(req.status)),
+                  ("Release", f'<a href="/cycle/{quote(req.release)}">{escape(req.release)}</a>' if req.release else '<span class="dim">none</span>')]
+        if req.depends:
+            facts.append(("Depends on", ", ".join(ref(d) for d in req.depends)))
+        if req.done_when:
+            facts.append(("Done when", "".join(f'<div class="line">{escape(d)}</div>' for d in req.done_when)))
+    else:
+        facts.append(("Requirements", ", ".join(ref(r.id) for r in cap.requirements) or '<span class="dim">none</span>'))
+    rows = "".join(f"<dt>{label}</dt><dd>{value}</dd>" for label, value in facts)
+    text = f'<div class="prose">{escape(spec["prose"])}</div>' if spec["prose"] else '<p class="empty">No prose under the front block</p>'
+    return (
+        f'<div class="two"><div class="panel"><div class="head">{escape((req or cap).id)}<small>from the spec</small></div>'
+        f'<div class="body"><dl class="facts">{rows}</dl></div></div>'
+        f'<div class="panel"><div class="head">{escape(cap.file)}</div><div class="body">{text}</div></div></div>'
+    )
+
+
 def render_item(project, item, module=None, cycle=None, parent=None, children=(), needs=(), unblocks=(), history=(),
-                modules=(), cycles=(), can_delegate: bool = False, agent: dict | None = None) -> str:
+                modules=(), cycles=(), activity=(), assignee=None, labels=(), runs=(), can_resume: bool = False,
+                spec: dict | None = None, can_delegate: bool = False, agent: dict | None = None, inbox: int = 0) -> str:
     """Live detail page of one work item for `nod serve`. On top its status, the moves allowed and Edit;
-    below, one tab at a time: facts and description, the epic's children and the dependencies, the
-    recorded status history, and the agent."""
+    below, one tab at a time: facts and description, the timeline with the reply box, the epic's children and the
+    dependencies, the recorded status history, the team (runs and Hand to team), and the spec section.
+    runs: the item's runs with their live state; spec: the section of the spec tree its spec ref names, when found."""
     x = item
     facts = [
         ("Type", x.type.value),
@@ -428,6 +494,13 @@ def render_item(project, item, module=None, cycle=None, parent=None, children=()
         facts.append(("Plan", escape(x.plan_path)))
     if x.memory_path:
         facts.append(("Memory", escape(x.memory_path)))
+    if assignee:
+        facts.append(("Assignee", escape(assignee)))
+    if labels:
+        facts.append(("Labels", " ".join(f'<span class="badge">{escape(n)}</span>' for n in labels)))
+    if x.spec_ref:
+        facts.append(("Spec", f'<a href="#spec">{escape(x.spec_ref)}</a> · {escape(spec["capability"].file)}' if spec
+                      else f'{escape(x.spec_ref)} <span class="dim">not in the spec tree</span>'))
     rows = "".join(f"<dt>{label}</dt><dd>{value}</dd>" for label, value in facts)
     description = f'<div class="prose">{escape(x.description)}</div>' if x.description else '<p class="empty">No description</p>'
 
@@ -441,6 +514,9 @@ def render_item(project, item, module=None, cycle=None, parent=None, children=()
     panels = [("overview", "Overview", "", (
         f'<div class="two"><div class="panel"><div class="head">Facts</div><div class="body"><dl class="facts">{rows}</dl></div></div>'
         f'<div class="panel"><div class="head">Description</div><div class="body">{description}</div></div></div>'
+    )), ("timeline", "Timeline", str(len(activity)) if activity else "", (
+        f'<div class="panel"><div class="head">Timeline<small>UTC, oldest first</small></div>'
+        f'<div class="body timeline">{_timeline(activity)}{reply_form(x)}</div></div>'
     ))]
     related = [(t, g) for t, g in (("Children", children), ("Needs first", needs), ("Unblocks", unblocks)) if g]
     if related:
@@ -454,14 +530,17 @@ def render_item(project, item, module=None, cycle=None, parent=None, children=()
             f'<div class="panel"><div class="head">{len(history)} moves<small>newest first</small></div>'
             f'<div class="body">{moves}</div></div>'
         )))
-    if can_delegate or agent:
-        panels.append(("agent", "Agent", "running" if agent and agent["running"] else "", agent_panel(x, can_delegate, agent)))
+    alive = sum(1 for r in runs if r["alive"])
+    panels.append(("team", "Team", f"{alive} live" if alive else str(len(runs)) if runs else "",
+                   team_panel(x, runs, assignee, can_resume, can_delegate, agent)))
+    if spec:
+        panels.append(("spec", "Spec", escape(x.spec_ref), _spec_panel(spec)))
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <title>{escape(x.identifier)} · {escape(x.title)}</title>
 <style>{CSS}</style></head>
 <body><div class="page">
-{nav_bar(project, cycles, modules, f"/cycle/{cycle.slug}" if cycle else "/unplanned")}
+{nav_bar(project, cycles, modules, f"/cycle/{cycle.slug}" if cycle else "/unplanned", inbox=inbox)}
 <h1 data-id="{escape(x.identifier)}" data-status="{x.status.value}"><span class="chip">{escape(x.identifier)}</span> {escape(x.title)}</h1>
 {item_bar(x, modules, cycles, working=bool(agent and agent["running"]))}
 {tabs(panels)}
@@ -470,7 +549,51 @@ def render_item(project, item, module=None, cycle=None, parent=None, children=()
 """
 
 
-def render_dashboard(project, cycles, items, modules, current=None, activity=(), worked=None, running=()) -> str:
+def _scope(scope: dict) -> str:
+    """A cycle's release as the spec has it, folded: the goals it serves and the requirements that name it, each
+    with the item that carries it. scope: {"release", "goals" [(id, title)], "requirements" [(requirement, item)]}."""
+    goals = "".join(f'<div class="line"><b>{escape(g)}</b> {escape(title)}</div>' for g, title in scope["goals"])
+    rows = "".join(
+        f'<div class="line"><b>{escape(r.id)}</b> {escape(r.title)}<span class="badge">{escape(r.status)}</span>'
+        + (f'<span class="badge s-{item.status.value}">{_link(item, escape(item.identifier))} '
+           f'{item.status.value.replace("_", " ")}</span>' if item else '<span class="dim"> no item yet</span>')
+        + "</div>"
+        for r, item in scope["requirements"]
+    )
+    goal_count, req_count = len(scope["goals"]), len(scope["requirements"])
+    return (
+        f'<details id="d-scope" class="fold"><summary><h2>Release scope<small>{goal_count} goal{"" if goal_count == 1 else "s"} · '
+        f'{req_count} requirement{"" if req_count == 1 else "s"} · {escape(scope["release"].file)}</small></h2></summary>'
+        f'<div class="two"><div class="panel"><div class="head">Goals</div><div class="body">{goals or "<p class=empty>No goals named</p>"}</div></div>'
+        f'<div class="panel"><div class="head">Requirements<small>spec status · item</small></div>'
+        f'<div class="body">{rows or "<p class=empty>No requirement names this release</p>"}</div></div></div></details>'
+    )
+
+
+def render_inbox(project, cycles, modules, entries) -> str:
+    """The owner's inbox for `nod serve`: every item waiting on the owner (labelled `waiting-owner`) with its latest
+    Q (owner) line and a reply box. entries: (item, the latest Q (owner) comment or None)."""
+    cards = "".join(
+        f'<div class="panel ask"><div class="head">{_line(x, status=True)}</div><div class="body">'
+        + (_said(q["created_at"], q["author"], q["body"]) if q else '<p class="empty">No Q (owner) line on the item yet</p>')
+        + f"{reply_form(x)}</div></div>"
+        for x, q in entries
+    )
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>{escape(project.identifier)} · inbox</title>
+<style>{CSS}</style></head>
+<body><div class="page">
+{nav_bar(project, cycles, modules, "/inbox", inbox=len(entries))}
+<h1>{escape(project.identifier)} / Inbox</h1>
+<div class="meta"><span class="chip">{len(entries)} waiting</span>items labelled waiting-owner, newest question shown</div>
+<div class="asks">{cards or '<p class="empty">Nothing waits on you</p>'}</div>
+<footer>Source: nod · {escape(project.name)}</footer>
+</div>{LIVE_SCRIPT}</body></html>
+"""
+
+
+def render_dashboard(project, cycles, items, modules, current=None, activity=(), worked=None, running=(), inbox: int = 0) -> str:
     """Live overview for `nod serve`: what is in progress now, every cycle with its progress, the items
     of the current cycle by status, and the latest moves folded away."""
     colour = {m.id: NOTE_COLOURS[i % len(NOTE_COLOURS)] for i, m in enumerate(modules)}
@@ -528,7 +651,7 @@ def render_dashboard(project, cycles, items, modules, current=None, activity=(),
 <title>{escape(project.identifier)} · live</title>
 <style>{CSS}</style></head>
 <body><div class="page">
-{nav_bar(project, cycles, modules, "/")}
+{nav_bar(project, cycles, modules, "/", inbox=inbox)}
 <h1>{escape(project.identifier)} / Live</h1>
 <div class="meta"><span class="chip">{len(items)} items</span>{escape(project.name)} · {today()} UTC{f" · cycle time {average}" if (average := _cycle_time(items, worked)) else ""}</div>
 <h2><span class="chip">00</span>Now</h2>
@@ -544,12 +667,13 @@ def render_dashboard(project, cycles, items, modules, current=None, activity=(),
 """
 
 
-def render_cycle(project, cycle, items, modules, live: bool = False, real: bool = True, running=(), cycles=()) -> str:
+def render_cycle(project, cycle, items, modules, live: bool = False, real: bool = True, running=(), cycles=(),
+                 scope: dict | None = None, inbox: int = 0) -> str:
     """The printable report of one cycle: its figures, then its cards to cut out. live makes it the
     cycle's page in `nod serve` instead: the bar on top, the figures, the cycle's status, dates and
-    description, then a filterable kanban board (one column per status), and self reload. real is False
-    for the stand in that holds the items in no cycle; running names the items an agent is working on;
-    cycles feed the bar's links."""
+    description, the release scope from the spec, then a filterable kanban board (one column per status), and
+    self reload. real is False for the stand in that holds the items in no cycle; running names the items an
+    agent is working on; cycles feed the bar's links; scope is the cycle's release in the spec (nod.cli.live)."""
     module_name = {m.id: m.name for m in modules}
     items = sorted(items, key=lambda x: (STATUS_ORDER.index(x.status), PRIORITY_ORDER.index(x.priority), x.sequence_id))
     module_ids = list(dict.fromkeys(x.module_id for x in items))
@@ -580,10 +704,11 @@ def render_cycle(project, cycle, items, modules, live: bool = False, real: bool 
 <title>{escape(project.identifier)} · {escape(cycle.name)}</title>
 <style>{CSS}</style></head>
 <body><div class="page">
-{nav_bar(project, cycles, modules, f"/cycle/{cycle.slug}" if real else "/unplanned", pin=cycle if real else None)}
+{nav_bar(project, cycles, modules, f"/cycle/{cycle.slug}" if real else "/unplanned", pin=cycle if real else None, inbox=inbox)}
 <h1>{escape(project.identifier)} / {escape(cycle.name)}</h1>
 {summary}
 {release}
+{_scope(scope) if scope else ""}
 {f'<div class="tools">{tools}</div>' if tools else ""}
 {board}
 <footer>Source: nod · {escape(project.name)}</footer>

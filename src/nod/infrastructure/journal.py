@@ -28,18 +28,20 @@ def _cut(text: str, limit: int) -> str:
 
 
 def append(db: Path, **fields) -> None:
-    """Write one line: the process (time, actor, argv, pid, cwd, branch, nod and schema version), then fields.
-    A project nod has no database for gets no journal."""
+    """Write one line: the process (time, actor, argv, pid, cwd, branch, nod and schema version), then fields; a
+    command given in fields (a page of nod serve names its action) replaces argv. A project nod has no database for
+    gets no journal."""
     try:
         if not db.exists():
             return
         at = datetime.now(timezone.utc)
         line = {
             "at": at.isoformat(), "actor": os.environ.get("NOD_ACTOR") or None,
-            "command": [_cut(arg, 200) for arg in [Path(sys.argv[0]).name, *sys.argv[1:]]],
+            "command": [Path(sys.argv[0]).name, *sys.argv[1:]],
             "result": "ok", "message": None, "items": [], "exit": None, "pid": os.getpid(), "cwd": os.getcwd(),
             "branch": _branch(), "nod": _version(), "schema": None,
         } | fields
+        line["command"] = [_cut(str(arg), 200) for arg in line["command"]]
         if line["message"]:
             line["message"] = _cut(line["message"], 1000)
         if line["schema"] is None:
