@@ -36,7 +36,10 @@ def test_cycle_figures_split_every_stage_and_mark_today(tmp_path):
     # one bar of every stage, each block as long as its hours, and today's place in the 14 days
     assert 'aria-label="done 1 · 3h, todo 1 · 1h"' in page
     assert '<i class="st-done" style="flex:3"' in page and '<i class="st-todo" style="flex:1"' in page
-    assert "day 3 of 14" in page and 'style="left:21.4%"' in page
+    assert "day 3 of 14 · 11 days left" in page and 'style="left:21.4%"' in page
+    # 75% done by estimate against 21% of the time gone, and the burndown down to 1h of 4h
+    assert "75% done vs 21% of time" in page and "ahead 54 pts" in page
+    assert '<svg class="burn"' in page and "Burndown: 1h of 4h left" in page
     # a bar per module, longest first, on one scale
     assert page.index(">Vault<") < page.index(">no module<") and 'style="width:33.3%"' in page
 
@@ -46,3 +49,15 @@ def test_cycle_report_unknown_cycle(tmp_path):
     result = run("cycle", "report", "nope", cwd=root)
     assert result.returncode != 0
     assert "Cycle not found" in result.stderr
+
+
+def test_cycle_not_started_has_no_pace_or_burndown(tmp_path):
+    root = setup(tmp_path)
+    start = datetime.now(timezone.utc).date() + timedelta(days=3)
+    run("cycle", "add", "Later", "--start", start.isoformat(), "--end", (start + timedelta(days=13)).isoformat(), cwd=root)
+    run("task", "add", "Waiting", "--cycle", "later", "--estimate", "1h", cwd=root)
+
+    run("cycle", "report", "later", "--out", "r.html", cwd=root)
+    page = (root / "r.html").read_text()
+    assert "starts in 3 days" in page
+    assert "of time" not in page and '<svg class="burn"' not in page
