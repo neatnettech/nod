@@ -799,25 +799,15 @@ def task_show(identifier: str = typer.Argument(...), as_json: bool = typer.Optio
         result = services.items.get(project.id, identifier)
         if not result:
             raise typer.BadParameter(f"Work item not found: {identifier}")
+        if as_json:
+            typer.echo(json.dumps(services.view(result), indent=2))
+            return
         parent_obj = services.items.get_by_id(result.parent_id) if result.parent_id else None
         kids = services.children(result)
         history = services.history(result)
         assignee = services.member_names().get(result.assignee_id)
         labels = services.label_names().get(result.id, [])
         comments, relations, activity = services.comments(result), services.relations(result), services.activity(result)
-        if as_json:
-            data = {k: v if isinstance(v, (str, int, float, bool, type(None))) else str(v) for k, v in vars(result).items()}
-            data["parent"] = parent_obj.identifier if parent_obj else None
-            data["children"] = [
-                {"identifier": k.identifier, "title": k.title, "status": k.status.value} for k in kids
-            ]
-            data["history"] = [{"from": c.from_status, "to": c.to_status, "at": str(c.at)} for c in history]
-            data |= {
-                "assignee": assignee, "labels": labels, "comments": comments, "relations": relations,
-                "activity": activity, "runs": services.runs(item=result),
-            }
-            typer.echo(json.dumps(data, indent=2, default=str))  # default: the timestamps print like history's
-            return
         console.print(result)
         if parent_obj:
             console.print(f"Parent: {parent_obj.identifier}  {parent_obj.title}")

@@ -926,6 +926,21 @@ class Services:
     def children(self, item):
         return self.items.list(self.project.id, parent=item)
 
+    def view(self, item) -> dict:
+        """One item whole, as task show --json prints it and the MCP get tool returns it: its fields, then its
+        parent, children, status history, assignee, labels, comments, relations, activity and runs. JSON ready:
+        ids, enums and times are text."""
+        parent = self.items.get_by_id(item.parent_id) if item.parent_id else None
+        data = vars(item) | {
+            "parent": parent and parent.identifier,
+            "children": [{"identifier": k.identifier, "title": k.title, "status": k.status.value} for k in self.children(item)],
+            "history": [{"from": c.from_status, "to": c.to_status, "at": c.at} for c in self.history(item)],
+            "assignee": self.member_names().get(item.assignee_id), "labels": self.label_names().get(item.id, []),
+            "comments": self.comments(item), "relations": self.relations(item), "activity": self.activity(item),
+            "runs": self.runs(item=item),
+        }
+        return json.loads(json.dumps(data, default=str))
+
     def graph(self, module=None, cycle=None, orphaned: bool = False):
         """Dependency graph of the items in scope (a resolved module and/or cycle). A
         prerequisite outside the scope is not drawn; the item lists it under

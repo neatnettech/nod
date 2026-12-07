@@ -85,7 +85,8 @@ nod init
   upgraded). `NOD_ACTOR` in the environment is the default for `--as` wherever it exists, so an
   agent started with `NOD_ACTOR=backend` is named on every write without remembering `--as`; an
   `--as` given still wins. Without either the change has no actor (`spec sync` acts as `spec`, and the
-  `nod serve` pages write as `owner`)
+  `nod serve` pages write as `owner`). The `nod-mcp` write tools take the same name as `actor`, with
+  `NOD_ACTOR` as its default too
 * **Spec refs** tie an item to the requirement it implements: `--spec KIOSK-4` on `task add`
   and `task set` (an empty value clears it). A ref belongs to at most one item of the project,
   so setting one that another item carries is refused. `nod task list --spec KIOSK-4` finds
@@ -278,6 +279,8 @@ nightly export plus the journal account for everything since the last backup.
   `depends`; `run add` and `set`; `module add` and `set`; `cycle add` and `set`; `spec sync --apply`;
   `import` and `export`), every refused or failed command of any kind with its message, and every
   migration of the database with its from and to version
+* `nod-mcp` tool calls are logged the same way: every call of a tool that writes, every refused or
+  failed call, and the reads with `NOD_LOG_READS=1`
 * Reads are not logged, since hooks run `nod run find` on every prompt (a session nod does not know is
   an answer there, not a failure). `NOD_LOG_READS=1` logs them too
 * Each line is a single append (`O_APPEND`), so lines from processes writing at once never interleave,
@@ -285,7 +288,7 @@ nightly export plus the journal account for everything since the last backup.
   its own `.gitignore`: the journal belongs to this machine, not to the repository
 * The journal never breaks a command: when it cannot be written (a full disk, a read only folder) the
   command runs as ever, unlogged
-* Writes made through `nod-mcp` are not commands and are not in it; a migration they run is
+* Every `nod-mcp` write is in it too, refused and failed calls included, with the tool and its arguments as the command (see MCP)
 * Every write a `nod serve` page makes is in it, refused and failed ones too, under the actor the pages write as.
   Its `command` is `nod serve`, the action, its target and the fields the page sent, for example
   `["nod", "serve", "reply", "NOD-3", "--message", "Yes"]`, and its `exit` is null: no process ended. The chat
@@ -303,12 +306,14 @@ A line, wrapped here:
 
 * `at`: when, UTC, ISO 8601
 * `actor`: `--as`, else `NOD_ACTOR`, else null (`spec` for `spec sync`, which writes as `spec`)
-* `command`: the arguments as given, each cut to 200 characters
+* `command`: the arguments as given, each cut to 200 characters. For an MCP call: `nod-mcp`, the tool,
+  then each argument given a value other than its default as `name=value`, such as
+  `["nod-mcp", "work_item_update", "identifier=NOD-1", "status=done"]`
 * `result`: `ok`; `refused`, when nod said no (a bad option, an unknown item, a status move that is not
   allowed, spec errors); or `error`, when it failed (a crash, a database it cannot read). `message` says
   why, null when ok
 * `items`: the items the command named or touched, a new item's identifier included
-* `exit`: the exit code. `pid`, `cwd` and `branch` (git; null outside a repository or on a detached head)
+* `exit`: the exit code, null for an MCP call. `pid`, `cwd` and `branch` (git; null outside a repository or on a detached head)
   say where it ran, `nod` is the version and `schema` the database's schema version
 * `migration` `{"from", "to"}` on a migration's line; `sync` `{"plan", "drift"}` on a
   `spec sync --apply` line, the plan's changes counted by action and the drift counted
@@ -463,12 +468,20 @@ Every view accepts `--json` for scripting and agents.
 
 ## Agents
 
-`nod-mcp` exposes the same state as MCP tools: work item create/update/list,
+`nod-mcp` exposes the same state as MCP tools: work item create/update/list/get,
 project info, the board, the timeline, and the dependency graph. Work item
 create/update take a `parent` epic (an empty value detaches), list filters by it,
-and get returns the item's `children`. Point your
-MCP client at `nod-mcp` from inside the repository. Writes made through MCP are logged
-without an actor; `--as` on the CLI names one, and the `nod serve` pages write as `owner`.
+and get returns the item whole, the same as `nod task show --json`: its `children`,
+`history`, `assignee`, `labels`, `comments`, `relations`, `activity`, `runs` and
+`spec_ref`. Point your MCP client at `nod-mcp` from inside the repository.
+
+* Every write tool takes an `actor`, logged with the change as `--as` is, and
+  `NOD_ACTOR` in the server's environment is its default: start the server with
+  `NOD_ACTOR=backend` and every write it makes is named
+* `work_item_update` takes an `assignee`, as `task set --assignee` does (an empty
+  value clears it)
+* Every write lands in the operations journal with its actor, and so does a refused
+  or failed call (see Operations journal). The `nod serve` pages write as `owner`
 
 ## Development
 

@@ -1,6 +1,13 @@
+import inspect
+import os
+from contextlib import suppress
+from functools import wraps
+
 from mcp.server.fastmcp import FastMCP
 from sqlalchemy.exc import SQLAlchemyError
 
+from nod.domain.errors import NodError, NotFoundError
+from nod.infrastructure import journal
 from nod.infrastructure.database import create_session_factory, db_path
 from nod.infrastructure.repositories import ProjectRepository
 from nod.application.services import Services
@@ -24,7 +31,47 @@ def service():
     return session, Services(session, project)
 
 
-@mcp.tool()
+def tool(write: bool = False):
+    """Register a tool that the journal records as it records a nod command: a write always, a read only when it is
+    refused or fails, or with NOD_LOG_READS=1. An actor left out is NOD_ACTOR, as for --as."""
+    def register(fn):
+        signature = inspect.signature(fn)
+
+        @wraps(fn)  # FastMCP reads the parameters and the docstring through it
+        def call(*args, **kwargs):
+            bound = signature.bind(*args, **kwargs)
+            bound.apply_defaults()  # FastMCP passes every parameter; a direct call may not
+            given = [f"{k}={v}" for k, v in bound.arguments.items() if v != signature.parameters[k].default]
+            if "actor" in bound.arguments and bound.arguments["actor"] is None:
+                bound.arguments["actor"] = os.environ.get("NOD_ACTOR")
+            result, message, out = "ok", None, None
+            try:
+                out = fn(*bound.args, **bound.kwargs)
+                return out
+            except NodError as exc:
+                result, message = "refused", str(exc)
+                raise
+            except Exception as exc:
+                result, message = "error", f"{type(exc).__name__}: {exc}"
+                raise
+            finally:
+                if write or result != "ok" or os.environ.get("NOD_LOG_READS", "") not in ("", "0"):
+                    with suppress(Exception):  # the journal never breaks the call it records
+                        # the items named, as the CLI journals them, and the one a create made
+                        named = [bound.arguments[k].strip().upper() for k in ("identifier", "source", "target") if bound.arguments.get(k)]
+                        made = [out["identifier"]] if isinstance(out, dict) and "identifier" in out else []
+                        journal.append(
+                            db_path(), actor=bound.arguments.get("actor", os.environ.get("NOD_ACTOR")) or None,
+                            command=["nod-mcp", fn.__name__, *given], result=result, message=message,
+                            items=list(dict.fromkeys(named + made)),
+                        )
+
+        mcp.tool()(call)
+        return call
+    return register
+
+
+@tool()
 def project_get() -> dict:
     session, svc = service()
     try:
@@ -38,7 +85,7 @@ def project_get() -> dict:
         session.close()
 
 
-@mcp.tool()
+@tool()
 def work_item_list(
     status: str | None = None,
     module: str | None = None,
@@ -63,28 +110,19 @@ def work_item_list(
         session.close()
 
 
-@mcp.tool()
+@tool()
 def work_item_get(identifier: str) -> dict:
     session, svc = service()
     try:
         item = svc.items.get(svc.project.id, identifier)
         if not item:
-            raise ValueError(f"Work Item not found: {identifier}")
-        parent = svc.items.get_by_id(item.parent_id) if item.parent_id else None
-        return {
-            **vars(item),
-            "parent": parent.identifier if parent else None,
-            "children": [
-                {"identifier": c.identifier, "title": c.title, "status": c.status.value}
-                for c in svc.children(item)
-            ],
-            "history": [{"from": c.from_status, "to": c.to_status, "at": str(c.at)} for c in svc.history(item)],
-        }
+            raise NotFoundError(f"Work Item not found: {identifier}")
+        return svc.view(item)
     finally:
         session.close()
 
 
-@mcp.tool()
+@tool(write=True)
 def work_item_create(
     title: str,
     type: str = "task",
@@ -101,6 +139,7 @@ def work_item_create(
     memory_path: str | None = None,
     parent: str | None = None,
     status: str | None = None,
+    actor: str | None = None,
 ) -> dict:
     """status: backlog, todo (default) or in_progress. Use in_progress when you start the work right away."""
     from nod.domain.enums import WorkItemType, Priority
@@ -111,14 +150,14 @@ def work_item_create(
             title, description=description, type_=WorkItemType(type),
             priority=Priority(priority), module=module_obj, cycle=cycle_obj,
             estimate=estimate, branch=branch, from_branch=from_branch, to_branch=to_branch, due=due,
-            plan=plan_path, memory=memory_path, parent=svc.parent(parent), status=status,
+            plan=plan_path, memory=memory_path, parent=svc.parent(parent), status=status, actor=actor,
         )
         return vars(item)
     finally:
         session.close()
 
 
-@mcp.tool()
+@tool(write=True)
 def work_item_update(
     identifier: str,
     title: str | None = None,
@@ -137,6 +176,8 @@ def work_item_update(
     memory_path: str | None = None,
     parent: str | None = None,
     started_at: str | None = None,
+    assignee: str | None = None,
+    actor: str | None = None,
 ) -> dict:
     """parent: epic identifier to attach to; an empty string detaches.
     status moves one step at a time: backlog > todo > in_progress > done. hold (blocked) is entered from and left to
@@ -152,14 +193,14 @@ def work_item_update(
             module=module_obj, cycle=cycle_obj, branch=branch,
             from_branch=from_branch, to_branch=to_branch, due=due,
             started=started_at, completed=completed_at, plan=plan_path, memory=memory_path,
-            parent=svc.parent(parent), clear_parent=parent == "",
+            parent=svc.parent(parent), clear_parent=parent == "", assignee=assignee, actor=actor,
         )
         return vars(item)
     finally:
         session.close()
 
 
-@mcp.tool()
+@tool()
 def board(module: str | None = None, cycle: str | None = None, orphaned: bool = False) -> dict:
     from nod.domain.enums import WorkItemStatus
     session, svc = service()
@@ -185,7 +226,7 @@ def board(module: str | None = None, cycle: str | None = None, orphaned: bool = 
         session.close()
 
 
-@mcp.tool()
+@tool()
 def timeline() -> list[dict]:
     session, svc = service()
     try:
@@ -203,7 +244,7 @@ def timeline() -> list[dict]:
         session.close()
 
 
-@mcp.tool()
+@tool()
 def dependency_graph(module: str | None = None, cycle: str | None = None, orphaned: bool = False) -> dict:
     session, svc = service()
     try:
