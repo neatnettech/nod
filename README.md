@@ -86,7 +86,8 @@ nod init
 * **Spec refs** tie an item to the requirement it implements: `--spec KIOSK-4` on `task add`
   and `task set` (an empty value clears it). A ref belongs to at most one item of the project,
   so setting one that another item carries is refused. `nod task list --spec KIOSK-4` finds
-  the item, and `task list --json` and `task show --json` carry the ref as `spec_ref`
+  the item, and `task list --json` and `task show --json` carry the ref as `spec_ref`.
+  `nod spec sync` sets them from a spec tree (see Spec below)
 * **Assignee**: `nod task set NOD-3 --assignee alice` (an empty value clears it).
   `task list` and `task show` name the assignee; the list gets its column once someone is
   assigned
@@ -155,6 +156,92 @@ nod run find --session "$SESSION_ID" --json
 * Every run write is logged on its item with the `--as` actor (see Activity above).
   `run list --json`, `run find --json` and the `runs` of `task show --json` give runs the
   same shape: `{item, role, session, name, status, started_at, ended_at, summary}`
+
+## Spec
+
+A spec tree, such as `docs/spec`, says what the project should be, and nod's cycles, modules, epics and
+items can be made from it. The structure of a spec file is a TOML block between two `+++` lines at its top,
+read with Python's `tomllib`; the markdown under the block is prose for people. Four kinds of file are read:
+
+* `areas.md`: `[[area]]` tables with `slug`, `name` and `summary`. Each area becomes a module
+* `vision.md`: `[[goal]]` tables with `id`, `title`, `metric` and `target`
+* `releases/<slug>.md`: `slug`, `name`, `status` (`upcoming`, `active`, `completed` or `cancelled`),
+  `start` and `end` as TOML dates (both may be left out) and `goal` ids. Each release becomes a cycle
+* `<area>/<capability>.md`: a capability (`id`, `title`, `area`, `status`, `goal`, `code`, `design` and an
+  optional `nod`) with its `[[requirement]]` tables (`id`, `title`, `status`, `release`, `depends`,
+  `done_when` and an optional `nod`). A capability becomes an epic and each requirement an item. A
+  capability file without a front block is prose waiting for one: a warning, skipped by sync
+
+Other files, such as a README or a glossary, are not read.
+
+```bash
+nod spec check docs/spec           # validate the files; exits 1 on errors
+nod spec check docs/spec --strict  # a capability file without a front block is an error too
+nod spec sync docs/spec            # print the plan and the drift, write nothing
+nod spec sync docs/spec --apply    # write them, as the actor spec (--as names another)
+```
+
+`nod spec check` validates:
+
+* ids: a capability id is 2 to 16 capital letters and digits, a requirement id is its capability's id, a
+  dash and a number, and no id, goals included, is used twice
+* references: every area, release, goal and depends exists, a capability file sits in its area's folder,
+  and the depends form no loop
+* statuses: `proposed`, `planned`, `building`, `shipped` or `retired`; a planned, building or shipped
+  requirement names its release; a capability is shipped only when every requirement is shipped or retired
+* releases: the slug is the file name, and start is not after end
+* adoptions: no two entries adopt the same nod item
+
+An unknown key is a warning. Inside a nod repository check also prints the plan a sync would apply and the
+drift it would overwrite, and, as information, the modules no area defines, the open cycles no release
+defines and the open items with no spec ref.
+
+How sync makes nod match the spec:
+
+* Releases become cycles and areas modules, matched by slug. The spec owns a cycle's name, status, start and
+  end, and a module's name and description (the area's summary); a cycle's description stays nod's
+* Capabilities become epics. Requirements become items under their epic, in their release's cycle (the
+  `feature-bucket` cycle while proposed, or when retired without a release; sync makes that cycle when it is
+  missing), in their capability's area module, with `depends` as `depends_on` edges
+* Each item carries its spec id as `spec_ref`, which is how the next sync finds it: a second sync changes
+  nothing. `nod task list --spec KIOSK-4` finds the item of a requirement
+* `nod = "OSS-144"` adopts an existing item instead of making one; a capability adopts an epic
+* A new item's description is its title, a `Spec: <file> <id>` line and a `Done when:` list (one `* ` line
+  per entry); an epic gets its title and the Spec line. An adopted item keeps its description, and sync adds
+  the Spec line and the Done when list under it only when they are missing
+* The spec owns structure and intent: title, cycle, module, parent epic, depends and the Done when list.
+  nod owns progress: status once the work starts, branch, assignee, labels, comments and runs. A value the
+  spec owns that nod holds otherwise, say a cycle renamed by hand, is drift: check reports it and sync
+  overwrites it
+* Status: a new item starts where the spec says: backlog when proposed, todo when planned, in progress when
+  building, done with no start time when shipped, cancelled when retired. An existing item moves only so:
+  proposed moves todo back to backlog, planned moves backlog to todo, and retired cancels an open item but
+  never a done one. Building and shipped leave the status alone, and nothing is pulled back from in progress,
+  hold or done
+* Sync never deletes, not an item, a cycle, a module or a dependency
+* Every write on an item is logged in its activity as the actor `spec`, or the one `--as` names; nod keeps no
+  activity for cycles and modules
+* `--apply` writes under one write lock, all or nothing. An error, such as adopting an item nod lacks or
+  depends that would close a loop with a dependency recorded by hand, writes nothing and exits 1
+
+The plan and the drift, one line per change:
+
+```
+Plan (4):
+  create cycle release-1 "Release 1: First" (active 2026-12-01 → 2026-12-31)
+  create item KIOSK-2 "One kiosk per gym" (epic OSS-144, cycle feature-bucket, module gym-desk, backlog)
+  adopt OSS-319 as KIOSK-4
+  item OSS-319 KIOSK-4 depends on OSS-200 ACCESS-2
+Drift, the spec wins on sync (1):
+  cycle release-1 name: Renamed by hand → Release 1: First
+```
+
+With `--json` both print `{errors, warnings, plan, drift}`; check adds `unmapped` (`modules`, `cycles`,
+`items`) and sync adds `applied`. A change is an object with an `action` (`create`, `adopt`, `set`, `status`
+or `depends`), a `kind` (`cycle`, `module`, `epic` or `item`), a `ref` (the slug or the spec id), an `item`
+(its identifier, null while a dry run only plans to make it) and its details: `fields` for a create; `field`,
+`from` and `to` for a set, where a description says instead which sections it `added` and `replaced`; `from`
+and `to` for a status; `on` and `target` for a depends.
 
 ## Backup and restore
 

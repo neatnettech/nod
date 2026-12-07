@@ -22,10 +22,12 @@ module_app = typer.Typer(no_args_is_help=True, help="Manage modules.")
 cycle_app = typer.Typer(no_args_is_help=True, help="Manage cycles.")
 task_app = typer.Typer(no_args_is_help=True, help="Manage work items.")
 run_app = typer.Typer(no_args_is_help=True, help="Track the agent sessions working on items.")
+spec_app = typer.Typer(no_args_is_help=True, help="Check a spec tree, such as docs/spec, and sync nod to it.")
 app.add_typer(module_app, name="module")
 app.add_typer(cycle_app, name="cycle")
 app.add_typer(task_app, name="task")
 app.add_typer(run_app, name="run")
+app.add_typer(spec_app, name="spec")
 
 console = Console(markup=False)  # stored titles and names are data, never Rich markup
 
@@ -974,3 +976,130 @@ def run_find(
     if run is None:
         raise typer.Exit(1)
     typer.echo(json.dumps(run, indent=2, default=str) if as_json else _run_line(run))
+
+
+SPEC_DIR_HELP = "The spec folder, such as docs/spec."
+
+
+def _load_spec(directory: Path, strict: bool = False):
+    from nod.application.spec import load
+    if not directory.is_dir():
+        raise typer.BadParameter(f"{directory} is not a folder.")
+    return load(directory, strict=strict)
+
+
+def _shown(value) -> str:
+    return "none" if value is None or value == "" else str(value)
+
+
+def _change(c: dict) -> str:
+    """One planned change, or one drift, as a line."""
+    who = " ".join(filter(None, [c.get("item"), c["ref"]]))
+    if c["action"] == "create":
+        f = c["fields"]
+        if c["kind"] == "cycle":
+            dates = f" {_shown(f['start'])} → {_shown(f['end'])}" if f["start"] or f["end"] else ""
+            return f'create cycle {who} "{f["name"]}" ({f["status"]}{dates})'
+        if c["kind"] == "module":
+            return f'create module {who} "{f["name"]}"'
+        place = [f"epic {f['parent']}", f"cycle {f['cycle']}"] if c["kind"] == "item" else []
+        place += [f"module {f['module']}", f["status"]]
+        return f'create {c["kind"]} {who} "{f["title"]}" ({", ".join(place)})'
+    if c["action"] == "adopt":
+        return f"adopt {c['item']} as {c['ref']}"
+    if c["action"] == "status":
+        return f"{c['kind']} {who} status: {c['from']} → {c['to']}"
+    if c["action"] == "depends":
+        return f"{c['kind']} {who} depends on " + " ".join(filter(None, [c["target"], c["on"]]))
+    if c["field"] == "description":
+        parts = [f"adds the {s}" for s in c["added"]] + [f"replaces the {s}" for s in c["replaced"]]
+        return f"{c['kind']} {who} description: {', '.join(parts)}"
+    return f"{c['kind']} {who} {c['field']}: {_shown(c['from'])} → {_shown(c['to'])}"
+
+
+def _spec_report(result: dict, as_json: bool) -> None:
+    if as_json:
+        typer.echo(json.dumps(result, indent=2))
+        return
+
+    def section(title: str, lines: list, style=None) -> None:
+        if lines:
+            console.print(f"{title} ({len(lines)}):", style=style)
+            for line in lines:
+                console.print(f"  {line}", soft_wrap=True)  # one change, one line, however wide
+
+    section("Errors", result["errors"], "red")
+    section("Warnings", result["warnings"], "yellow")
+    if result["plan"] is None:
+        return
+    section("Plan", [_change(c) for c in result["plan"]])
+    section("Drift, the spec wins on sync", [_change(c) for c in result["drift"]], "yellow")
+    if unmapped := result.get("unmapped"):
+        console.print("Not in the spec (information):")
+        console.print("  modules no area defines: " + (", ".join(unmapped["modules"]) or "none"), soft_wrap=True)
+        console.print("  open cycles no release defines: " + (", ".join(unmapped["cycles"]) or "none"), soft_wrap=True)
+        section("  open items with no spec ref", [f"  {x['identifier']}  {x['status']}  {x['title']}" for x in unmapped["items"]])
+
+
+@spec_app.command("check")
+def spec_check(
+    directory: Path = typer.Argument(..., help=SPEC_DIR_HELP),
+    strict: bool = typer.Option(False, "--strict", help="A capability file without a front block is an error, not a warning."),
+    as_json: bool = typer.Option(False, "--json"),
+):
+    """Validate a spec tree; exits 1 on errors. Inside a nod repository it also prints the plan a sync would apply,
+    the drift it would overwrite, and the modules, open cycles and open items the spec does not define."""
+    spec = _load_spec(directory, strict)
+    result = {"errors": spec.errors, "warnings": spec.warnings, "plan": None, "drift": None, "unmapped": None}
+    if not spec.errors:
+        try:
+            session, project = require_project()
+        except typer.BadParameter:
+            session = None  # no nod here: the files alone are checked
+        if session is not None:
+            try:
+                result |= Services(session, project).sync_spec(spec)
+            except NodError as exc:
+                raise typer.BadParameter(str(exc))
+            finally:
+                session.close()
+    _spec_report(result, as_json)
+    if result["errors"]:
+        raise typer.Exit(1)
+    if not as_json:
+        console.print("The spec is valid" + (" and nod matches it." if result["plan"] == result["drift"] == [] else "."), style="green")
+
+
+@spec_app.command("sync")
+def spec_sync(
+    directory: Path = typer.Argument(..., help=SPEC_DIR_HELP),
+    apply: bool = typer.Option(False, "--apply", help="Write the changes. Without it sync only prints the plan."),
+    actor: str = typer.Option("spec", "--as", help=AS_HELP),
+    as_json: bool = typer.Option(False, "--json"),
+):
+    """Make nod match a spec tree: releases become cycles, areas modules, capabilities epics and requirements items.
+    Prints the plan and the drift; --apply writes them, all or nothing. Exits 1 on errors, writing nothing."""
+    spec = _load_spec(directory)
+    result = {"errors": spec.errors, "warnings": spec.warnings, "plan": None, "drift": None}
+    if not spec.errors:
+        session, project = require_project()
+        try:
+            result |= Services(session, project).sync_spec(spec, apply=apply, actor=actor)
+        except NodError as exc:  # rolled back already: nothing written
+            raise typer.BadParameter(str(exc))
+        finally:
+            session.close()
+        del result["unmapped"]  # check reports it
+    result["applied"] = apply and not result["errors"]
+    _spec_report(result, as_json)
+    if result["errors"]:
+        raise typer.Exit(1)
+    if as_json:
+        return
+    changes = len(result["plan"]) + len(result["drift"])
+    if not changes:
+        console.print("nod matches the spec: nothing to change.", style="green")
+    elif apply:
+        console.print(f"Applied {changes} changes" + (f" as {actor}." if actor else "."), style="green")
+    else:
+        console.print(f"Dry run, nothing written: --apply writes these {changes} changes.")

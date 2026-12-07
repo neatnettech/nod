@@ -2,6 +2,7 @@ from pathlib import Path
 import json
 import re
 from datetime import date, datetime, timezone
+from itertools import count
 from uuid import UUID, uuid4
 
 import networkx as nx
@@ -22,6 +23,7 @@ from nod.domain.enums import (
     WorkItemType,
 )
 from nod.domain.errors import DependencyCycleError, NotFoundError, ValidationError
+from nod.application.spec import BUCKET, INITIAL, spec_move, with_sections
 
 from nod.domain.models import Cycle, Module, StatusChange, WorkItem
 from nod.infrastructure.models import (
@@ -655,6 +657,228 @@ class Services:
         added = self._relate(source_item, target_item, RelationType.DEPENDS_ON, actor)
         self.session.commit()
         return added
+
+    def sync_spec(self, spec, apply: bool = False, actor: str | None = None) -> dict:
+        """What it takes to make nod match a spec without errors (nod.application.spec.load):
+        * plan: what to create or adopt, Spec sections to add to descriptions, status moves and depends;
+        * drift: each field the spec owns that nod holds otherwise; the sync overwrites it;
+        * errors: what nod cannot take, such as adopting an item it lacks, or depends that close a loop;
+        * unmapped: the modules, open cycles and open items the spec does not define.
+        With apply it writes the plan and the drift as actor, under one write lock, all or none: errors write nothing."""
+        if spec.errors:
+            raise ValidationError("The spec has errors; nod spec check lists them.")
+        if not apply:
+            return self._reconcile(spec, False, actor)
+        self.session.connection().exec_driver_sql("BEGIN IMMEDIATE")  # no writer between the plan and its writes
+        try:
+            result = self._reconcile(spec, False, actor)
+            if not result["errors"]:
+                result = self._reconcile(spec, True, actor)  # the same snapshot: the same changes, now written
+            if result["errors"]:
+                self.session.rollback()
+            else:
+                self.session.commit()
+            return result
+        except BaseException:
+            self.session.rollback()
+            raise
+
+    def _reconcile(self, spec, apply: bool, actor) -> dict:
+        """One pass over the spec: every difference is noted, and written too when apply."""
+        out = {"plan": [], "drift": [], "errors": [], "unmapped": {}}
+        pid, now = self.project.id, utcnow()
+
+        def note(drift: bool = False, **entry) -> None:
+            out["drift" if drift else "plan"].append(entry)
+
+        def fail(message: str) -> None:
+            out["errors"].append(message)
+
+        # releases become cycles and areas modules, matched by slug: names, dates and statuses come from the spec
+        cycles = {c.slug: c for c in self.cycles.list()}
+        for release in spec.releases:
+            want = {"name": release.name, "status": release.status, "start": release.start, "end": release.end}
+            cycle = cycles.get(release.slug)
+            if cycle is None:
+                cycles[release.slug] = cycle = Cycle(
+                    uuid4(), pid, release.name, release.slug, status=CycleStatus(release.status),
+                    start_date=release.start, end_date=release.end,
+                )
+                note(action="create", kind="cycle", ref=release.slug, fields=want)
+                if apply:
+                    self.cycles.add(cycle)
+                continue
+            have = {"name": cycle.name, "status": cycle.status.value, "start": cycle.start_date, "end": cycle.end_date}
+            for key in want:
+                if have[key] != want[key]:
+                    note(True, action="set", kind="cycle", ref=release.slug, field=key, **{"from": have[key], "to": want[key]})
+            if apply and have != want:
+                cycle.name, cycle.status = release.name, CycleStatus(release.status)
+                cycle.start_date, cycle.end_date = release.start, release.end
+                self.cycles.update(cycle)
+        if BUCKET not in cycles and any(r.cycle == BUCKET for c in spec.capabilities for r in c.requirements):
+            cycles[BUCKET] = Cycle(uuid4(), pid, "Feature bucket", BUCKET)  # no release defines it: made, never owned
+            note(action="create", kind="cycle", ref=BUCKET, fields={"name": "Feature bucket", "status": "upcoming", "start": None, "end": None})
+            if apply:
+                self.cycles.add(cycles[BUCKET])
+        modules = {m.slug: m for m in self.modules.list()}
+        for area in spec.areas:
+            want = {"name": area.name, "description": area.summary or None}
+            module = modules.get(area.slug)
+            if module is None:
+                modules[area.slug] = module = Module(uuid4(), pid, area.name, area.slug, description=want["description"])
+                note(action="create", kind="module", ref=area.slug, fields=want)
+                if apply:
+                    self.modules.add(module)
+                continue
+            have = {"name": module.name, "description": module.description or None}
+            for key in want:
+                if have[key] != want[key]:
+                    note(True, action="set", kind="module", ref=area.slug, field=key, **{"from": have[key], "to": want[key]})
+            if apply and have != want:
+                module.name, module.description = area.name, want["description"]
+                self.modules.update(module)
+        if apply:
+            self.session.flush()  # cycles and modules before the items that point at them: a flush orders by class
+
+        # capabilities become epics and requirements items, each found by its spec_ref, else adopted, else made
+        items = self.items.list(pid)
+        by_ref = {x.spec_ref: x for x in items if x.spec_ref}
+        by_ident = {x.identifier: x for x in items}
+        by_id = {x.id: x for x in items}
+        module_slug = {m.id: m.slug for m in modules.values()}
+        cycle_slug = {c.id: c.slug for c in cycles.values()}
+        sequence = count(self.items.next_sequence(pid))  # under the write lock when apply: nobody takes a number meanwhile
+        fresh: set[UUID] = set()  # the items this pass makes
+        placed: dict[str, WorkItem] = {}  # spec id -> its item
+
+        def ident(item) -> str | None:
+            """An item's identifier; None while a dry run only plans to make it."""
+            return None if item.id in fresh and not apply else item.identifier
+
+        def label(item) -> str | None:
+            return item and (ident(item) or item.spec_ref)
+
+        def make(ref, epic, title, state, file, module, cycle, parent, done_when) -> WorkItem:
+            status, seq = INITIAL[state], next(sequence)
+            item = WorkItem(
+                uuid4(), pid, seq, f"{self.project.identifier}-{seq}", title,
+                description=with_sections(title, file, ref, done_when)[0],
+                type=WorkItemType.EPIC if epic else WorkItemType.TASK, status=status,
+                parent_id=parent and parent.id, module_id=module.id, cycle_id=cycle and cycle.id,
+                # sync makes an item in the stage the spec says, a done one with no start: it shipped before nod knew it
+                started_at=now if status is WorkItemStatus.IN_PROGRESS else None,
+                completed_at=now if status is WorkItemStatus.DONE else None, spec_ref=ref,
+            )
+            fresh.add(item.id)
+            by_id[item.id] = item
+            if apply:
+                self.items.add(item)
+                self.session.flush()  # the item row first: the log entries point at it
+                self._log(item, "created", {"title": title, "type": item.type.value}, actor, now)
+                self._log(item, "status", {"from": None, "to": status.value}, actor, now)
+            fields = {"title": title, "status": status.value, "module": module.slug}
+            if not epic:
+                fields |= {"cycle": cycle.slug, "parent": label(parent)}
+            note(action="create", kind="epic" if epic else "item", ref=ref, item=ident(item), fields=fields)
+            return item
+
+        def place(ref, nod, epic, title, state, file, module, cycle=None, parent=None, done_when=None):
+            kind = "epic" if epic else "item"
+            item, target = by_ref.get(ref), by_ident.get(nod.upper()) if nod else None
+            if nod and target is None:
+                return fail(f"{file}: {ref} adopts {nod}, which nod does not have")
+            if item is not None and target is not None and item.id != target.id:
+                return fail(f"{file}: {ref} adopts {target.identifier}, but {item.identifier} carries {ref}")
+            if item is None and target is not None and target.spec_ref:
+                return fail(f"{file}: {ref} adopts {target.identifier}, which carries {target.spec_ref}")
+            adopt, item = item is None and target is not None, item or target
+            if item is None:
+                placed[ref] = make(ref, epic, title, state, file, module, cycle, parent, done_when)
+                return placed[ref]
+            if epic and item.type is not WorkItemType.EPIC:
+                return fail(f"{file}: {ref} is a capability, so {item.identifier} must be an epic, not a {item.type.value}")
+            if not epic and parent.id not in fresh and parent.id != item.parent_id:
+                try:
+                    self._check_parent(item, parent)
+                except ValidationError as exc:
+                    return fail(f"{file}: {ref}: {exc}")
+            changed = False
+            if adopt:
+                note(action="adopt", kind=kind, ref=ref, item=item.identifier)
+                if apply:
+                    item.spec_ref, changed = ref, True
+                    self._log(item, "spec", {"from": None, "to": ref}, actor)
+            # the spec owns these: a value nod holds otherwise is drift, overwritten
+            want = {"title": ("title", title, title), "module": ("module_id", module.id, module.slug)}
+            have = {"title": item.title, "module": module_slug.get(item.module_id)}
+            if not epic:
+                want |= {"cycle": ("cycle_id", cycle.id, cycle.slug), "parent": ("parent_id", parent.id, label(parent))}
+                have |= {"cycle": cycle_slug.get(item.cycle_id), "parent": label(by_id.get(item.parent_id))}
+            for key, (attr, value, shown) in want.items():
+                if have[key] != shown:
+                    note(True, action="set", kind=kind, ref=ref, item=item.identifier, field=key, **{"from": have[key], "to": shown})
+                    if apply:
+                        setattr(item, attr, value)
+                        self._log(item, key, {"from": have[key], "to": shown}, actor)
+                        changed = True
+            text, added, replaced = with_sections(item.description, file, ref, done_when)
+            if added or replaced:
+                note(bool(replaced), action="set", kind=kind, ref=ref, item=item.identifier, field="description", added=added, replaced=replaced)
+                if apply:
+                    self._log(item, "description", {"from": item.description or None, "to": text}, actor)
+                    item.description, changed = text, True
+            if (move := spec_move(state, item.status)) is not None:
+                note(action="status", kind=kind, ref=ref, item=item.identifier, **{"from": item.status.value, "to": move.value})
+                if apply:
+                    self._move(item, move, actor)
+                    changed = True
+            if changed:  # an unchanged row is not written: its updated_at stays
+                self.items.update(item)
+            placed[ref] = item
+            return item
+
+        for cap in spec.capabilities:
+            module = modules[cap.area]
+            if epic := place(cap.id, cap.nod, True, cap.title, cap.status, cap.file, module):
+                for req in cap.requirements:
+                    place(req.id, req.nod, False, req.title, req.status, cap.file, module, cycles[req.cycle], epic, req.done_when)
+
+        # depends become depends_on edges; sync adds the missing ones and never removes one
+        rel = WorkItemRelationModel
+        edges = set(self.session.execute(
+            select(rel.source_work_item_id, rel.target_work_item_id).where(rel.relation_type == RelationType.DEPENDS_ON.value)
+        ).tuples())
+        graph = nx.DiGraph((UUID(s), UUID(t)) for s, t in sorted(edges))  # sorted: the same loop found on every run
+        for cap in spec.capabilities:
+            for req in cap.requirements:
+                for on in req.depends:
+                    source, target = placed.get(req.id), placed.get(on)
+                    if source is None or target is None or (str(source.id), str(target.id)) in edges:
+                        continue  # an item in error is reported already
+                    graph.add_edge(source.id, target.id)
+                    note(action="depends", kind="item", ref=req.id, item=ident(source), on=on, target=ident(target))
+                    if apply:
+                        self._relate(source, target, RelationType.DEPENDS_ON, actor)
+        if not nx.is_directed_acyclic_graph(graph):
+            loop = [label(by_id[u]) for u, _ in nx.find_cycle(graph)]
+            loop = loop[loop.index(min(loop)):] + loop[:loop.index(min(loop))]
+            fail(f"the depends would close a loop in nod: {' → '.join(loop + loop[:1])}")
+
+        areas, releases = {a.slug for a in spec.areas}, {r.slug for r in spec.releases} | {BUCKET}
+        mapped = {x.id for x in placed.values()}
+        out["unmapped"] = {
+            "modules": sorted(slug for slug in modules if slug not in areas),
+            "cycles": sorted(
+                slug for slug, c in cycles.items()
+                if slug not in releases and c.status in (CycleStatus.UPCOMING, CycleStatus.ACTIVE)
+            ),
+            "items": [
+                {"identifier": x.identifier, "status": x.status.value, "title": x.title} for x in items
+                if x.status not in (WorkItemStatus.DONE, WorkItemStatus.CANCELLED) and not x.spec_ref and x.id not in mapped
+            ],
+        }
+        return out
 
     def _dependency_graph(self):
         graph = nx.DiGraph()
