@@ -125,8 +125,8 @@ class WorkItemRepository:
             stmt = stmt.where(WorkItemModel.type == type_.value)
         if parent:
             stmt = stmt.where(WorkItemModel.parent_id == str(parent.id))
-        if spec:
-            stmt = stmt.where(WorkItemModel.spec_ref == spec)
+        if spec and spec.strip():
+            stmt = stmt.where(WorkItemModel.spec_ref == spec.strip())  # stored stripped by task add and set
         if orphaned:  # not yet placed: no module, or not in any cycle
             stmt = stmt.where(or_(WorkItemModel.module_id.is_(None), WorkItemModel.cycle_id.is_(None)))
         for name in labels:  # every label given, not any of them

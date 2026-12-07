@@ -956,13 +956,19 @@ def run_find(
     as_json: bool = typer.Option(False, "--json"),
 ):
     """The run of one session, with its item and role. A session nod does not know exits 1 and prints nothing,
-    so a hook can test it on every prompt."""
+    so a hook can test it on every prompt; a database that cannot be read exits 2 with the reason on stderr."""
     try:
         session, project = require_project()
     except typer.BadParameter:  # no nod here: no session of ours either
         raise typer.Exit(1)
+    except (NodError, SQLAlchemyError, OSError) as exc:  # locked or broken: not the same as unknown
+        typer.echo(f"nod run find: {exc}", err=True)
+        raise typer.Exit(2)
     try:
         run = Services(session, project).find_run(session_id)
+    except (NodError, SQLAlchemyError) as exc:
+        typer.echo(f"nod run find: {exc}", err=True)
+        raise typer.Exit(2)
     finally:
         session.close()
     if run is None:

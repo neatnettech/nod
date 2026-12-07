@@ -523,6 +523,8 @@ class Services:
                         f"Session {session} is the {run.role} run of {taken.identifier}: a session runs one item in one role."
                     )
                 else:
+                    if name and name != run.name:  # a reopen may name the session anew
+                        run.name = name
                     self._move_run(run, item, RunStatus.RUNNING, actor)
                 self.session.commit()
                 return self._run_view(run, item.identifier)
@@ -533,6 +535,8 @@ class Services:
 
     def set_run(self, session: str, status=None, summary=None, actor=None) -> dict:
         """Move a run to another status, set its summary (an empty one clears it), or both."""
+        if status is None and summary is None:
+            raise ValidationError("Give --status or --summary.")
         run = self._run(session)
         if run is None:
             raise NotFoundError(f"No run has session {session}.")

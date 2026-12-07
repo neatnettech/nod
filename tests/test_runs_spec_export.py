@@ -293,3 +293,17 @@ def test_the_migration_keeps_every_row_of_a_real_database():
     finally:
         for suffix in ("", "-wal", "-shm"):
             Path(f"{copy}{suffix}").unlink(missing_ok=True)
+
+
+def test_review_fixes_reopen_names_set_needs_a_change_spec_filter_strips(tmp_path):
+    root = repo(tmp_path)
+    nod(root, "task", "add", "Kiosk", "--spec", "KIOSK-1")
+    nod(root, "run", "add", "NOD-1", "--role", "backend", "--session", "s-1")
+    nod(root, "run", "set", "s-1", "--status", "done")
+    nod(root, "run", "add", "NOD-1", "--role", "backend", "--session", "s-1", "--name", "NOD-1 backend")
+    reopened = json.loads(nod(root, "run", "find", "--session", "s-1", "--json"))
+    assert (reopened["status"], reopened["name"]) == ("running", "NOD-1 backend"), "a reopen may name the session"
+    refused = run("run", "set", "s-1", cwd=root)
+    assert refused.returncode != 0 and "Give --status or --summary" in error(refused)
+    listed = json.loads(nod(root, "task", "list", "--spec", " KIOSK-1 ", "--json"))
+    assert [i["identifier"] for i in listed] == ["NOD-1"], "the filter strips like the write does"

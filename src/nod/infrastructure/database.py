@@ -85,9 +85,11 @@ MIGRATIONS = [
         )""",
         "ALTER TABLE work_items ADD COLUMN spec_ref VARCHAR(100)",
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_work_items_spec_ref ON work_items (project_id, spec_ref)",
-        # Members of one name (two first uses at the same instant) merge into the oldest. Members carry no
-        # created_at, so rowid, the order rows were inserted in, decides. Every member foreign key is repointed,
-        # then the later rows go and the unique index keeps it that way.
+        # Members of one name (two first uses at the same instant) merge into one. Members carry no created_at,
+        # so the lowest rowid wins: the insert order, unless a VACUUM renumbered it, so which row survives is best
+        # effort while no reference is ever lost. Every member foreign key is repointed, then the later rows go and
+        # the unique index keeps it that way. An older nod that writes a new member during this step makes the index
+        # fail once; nothing is kept half done and the next command runs the migration again.
         """CREATE TEMP TABLE member_merge AS
            SELECT later.id AS old_id, first.id AS new_id
            FROM members AS later JOIN members AS first
