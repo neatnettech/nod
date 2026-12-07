@@ -18,7 +18,7 @@ from nod.domain.enums import ModuleStatus, Priority, WorkItemStatus, WorkItemTyp
 from nod.domain.errors import NodError
 from nod.infrastructure import journal
 from nod.infrastructure.database import (
-    create_schema, create_session_factory, db_path, export_database, import_database,
+    create_schema, create_session_factory, db_path, export_database, import_database, repo_root,
 )
 from nod.infrastructure.repositories import ProjectRepository
 from nod.infrastructure.git import GitService
@@ -112,7 +112,7 @@ def init(prefix: str = typer.Option("NOD", "--identifier"), name: str = typer.Op
     if not ProjectRepository(session).get():
         from nod.domain.models import Project
         from uuid import uuid4
-        project = Project(uuid4(), prefix.upper(), name or db.parent.parent.name)
+        project = Project(uuid4(), prefix.upper(), name or repo_root().name)
         ProjectRepository(session).add(project)
         session.commit()
     session.close()
