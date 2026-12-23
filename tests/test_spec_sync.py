@@ -303,6 +303,18 @@ def test_a_hand_edit_is_drift_in_check_and_the_spec_wins_on_sync(tmp_path):
     assert check(root, spec)["drift"] == []
 
 
+def test_a_module_description_edited_by_hand_reads_as_from_and_to_in_the_text_report(tmp_path):
+    root = repo(tmp_path)
+    spec = tree(root)
+    sync(root, spec)
+    nod(root, "module", "set", "gym-desk", "--description", "Edited by hand.")
+
+    assert [(d["kind"], d["field"], d["from"], d["to"]) for d in check(root, spec)["drift"]] == [
+        ("module", "description", "Edited by hand.", "Running a gym."),
+    ]
+    assert "module gym-desk description: Edited by hand. → Running a gym." in nod(root, "spec", "check", str(spec))
+
+
 def test_retired_cancels_an_open_item_but_leaves_a_done_one(tmp_path):
     root = repo(tmp_path)
     spec = tree(root)

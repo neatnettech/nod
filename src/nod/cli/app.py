@@ -1043,7 +1043,7 @@ def _change(c: dict) -> str:
         return f"{c['kind']} {who} status: {c['from']} → {c['to']}"
     if c["action"] == "depends":
         return f"{c['kind']} {who} depends on " + " ".join(filter(None, [c["target"], c["on"]]))
-    if c["field"] == "description":
+    if "added" in c:  # an item's description: the spec sections it adds or replaces (a module's has from and to)
         parts = [f"adds the {s}" for s in c["added"]] + [f"replaces the {s}" for s in c["replaced"]]
         return f"{c['kind']} {who} description: {', '.join(parts)}"
     return f"{c['kind']} {who} {c['field']}: {_shown(c['from'])} → {_shown(c['to'])}"
